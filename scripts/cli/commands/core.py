@@ -93,14 +93,15 @@ def execute(args):
             raise RuntimeError("Tier 2 implementation is supplied by the verification slice") from error
         tier2(args)
         return
+    overlay_args = [f"-DVCPKG_OVERLAY_PORTS={os.environ['VCPKG_OVERLAY_PORTS']}"] if os.environ.get("VCPKG_OVERLAY_PORTS") else []
     if args.command == "tidy":
         if not (build / 'compile_commands.json').exists():
             (build / "tmp").mkdir(parents=True, exist_ok=True)
-            print(run(["cmake", "--preset", args.preset, "-S", ROOT, "-B", build]))
+            print(run(["cmake", "--preset", args.preset, *overlay_args, "-S", ROOT, "-B", build]))
         run_tidy(build)
         return
     (build / "tmp").mkdir(parents=True, exist_ok=True)
-    print(run(["cmake", "--preset", args.preset, "-S", ROOT, "-B", build]))
+    print(run(["cmake", "--preset", args.preset, *overlay_args, "-S", ROOT, "-B", build]))
     if args.command == "setup": return
     print(run(["cmake", "--build", build, "--parallel", str(args.jobs)]))
     if args.command in ("test", "verify"):
