@@ -28,6 +28,7 @@ _TARGETS = Annotated[
 ]
 _JOBS = Annotated[int | None, typer.Option("-j", "--parallel", min=1)]
 _BUILD_DIR = Annotated[Path | None, typer.Option("--build-dir", envvar="DO_BUILD_DIR")]
+_RECONFIGURE = Annotated[bool, typer.Option("-r", "--reconfigure")]
 _VERBOSE = Annotated[bool, typer.Option("-v", "--verbose")]
 
 
@@ -321,3 +322,46 @@ def _cpp_files(paths):
                     raise ValueError(f"Source symlink leaves this checkout: {file}")
                 result.add(file)
     return sorted(result)
+
+
+def changed_cpp_files(roots, extensions=None):
+    extensions = extensions or CPP_EXTENSIONS
+    checkout = PROJECT_ROOT.resolve()
+    allowed_roots = []
+    for path in roots:
+        root = path.resolve() if isinstance(path, Path) else resolve_user_path(path)
+        if root.exists() and root.is_relative_to(checkout):
+            allowed_roots.append(root)
+
+    base = "HEAD"
+    for ref in ("clt/main", "origin/main", "main"):
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            base = _capture(["git", "merge-base", "HEAD", ref]).strip()
+            break
+
+    diff = ["git", "diff", "--name-only", "--diff-filter=ACMR", "-z"]
+    changed = _capture([*diff, f"{base}...HEAD"]).split("\0") if base != "HEAD" else []
+    changed.extend(_capture([*diff, "HEAD"]).split("\0"))
+    changed.extend(
+        _capture(["git", "ls-files", "--others", "--exclude-standard", "-z"]).split(
+            "\0"
+        )
+    )
+    selected = set()
+    for relative in filter(None, changed):
+        path = (checkout / relative).resolve()
+        if (
+            path.suffix in extensions
+            and path.is_file()
+            and path.is_relative_to(checkout)
+            and any(path.is_relative_to(root) for root in allowed_roots)
+        ):
+            selected.add(path)
+    return sorted(selected)

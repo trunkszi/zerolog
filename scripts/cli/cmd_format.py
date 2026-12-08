@@ -5,7 +5,13 @@ from typing import Annotated
 import typer
 
 from .engine_contract import load_repo_spec
-from .utils import PROJECT_ROOT, _capture, _cpp_files, find_clang_tool
+from .utils import (
+    PROJECT_ROOT,
+    _cpp_files,
+    changed_cpp_files,
+    find_clang_tool,
+    resolve_user_path,
+)
 
 
 def format_cmd(
@@ -19,26 +25,27 @@ def format_cmd(
     if not (paths or check or incremental or all_sources):
         raise ValueError("Select source paths, --check, --incremental, or --all")
     spec = load_repo_spec()
-    tool = find_clang_tool("clang-format", spec)
-    if not tool:
-        raise ValueError("clang-format is unavailable")
-    files = _cpp_files(
-        paths
-        or [
+    roots = (
+        [resolve_user_path(path) for path in paths]
+        if paths
+        else [
             PROJECT_ROOT / name
             for name in spec.format_roots
             if (PROJECT_ROOT / name).is_dir()
         ]
     )
+    files = _cpp_files(paths or roots)
     if incremental:
-        changed = _capture(["git", "diff", "--name-only", "-z", "HEAD"]).split("\0")
-        changed += _capture(
-            ["git", "ls-files", "--others", "--exclude-standard", "-z"]
-        ).split("\0")
-        selected = {(PROJECT_ROOT / name).resolve() for name in changed if name}
-        files = [path for path in files if path.resolve() in selected]
-    if not files and not incremental:
+        changed = set(changed_cpp_files(roots))
+        files = [path for path in files if path.resolve() in changed]
+        if not files:
+            ctx.obj.info("No changed C++ files found")
+            return
+    elif not files:
         raise ValueError("No C++ files selected")
+    tool = find_clang_tool("clang-format", spec)
+    if not tool:
+        raise ValueError("clang-format is unavailable")
     for offset in range(0, len(files), 64):
         flags = ["--dry-run", "--Werror"] if check else ["-i"]
         ctx.obj.run_command([tool, *flags, *files[offset : offset + 64]])

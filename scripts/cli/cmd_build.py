@@ -1,6 +1,7 @@
 """Configure the selected build tree and build explicit Ninja targets."""
 
 import os
+from typing import Annotated
 
 import typer
 
@@ -16,12 +17,14 @@ from .preset import (
     _RELWITHDEBINFO,
     _SANITIZER,
     _resolve_mode,
+    get_preset_cache_variable,
     get_preset_toolchain_name,
 )
 from .toolchains import get_toolchain_root
 from .utils import (
     _BUILD_DIR,
     _JOBS,
+    _RECONFIGURE,
     _TARGETS,
     _VERBOSE,
     PROJECT_ROOT,
@@ -35,6 +38,87 @@ from .utils import (
     prepare_build_environment,
 )
 
+_CMAKE_TRUE = {"ON", "TRUE", "1", "YES", "Y"}
+_OPTIMIZED_CONFIGS = {
+    "Release": ("RELEASE", "-O3 -DNDEBUG"),
+    "RelWithDebInfo": ("RELWITHDEBINFO", "-O2 -g -DNDEBUG"),
+}
+
+
+def _tuning_definitions(preset, spec, march=None, mtune=None, lto_jobs=None):
+    build_type = get_preset_cache_variable(preset, "CMAKE_BUILD_TYPE")
+    has_sanitizer = (
+        bool(set(preset.lower().split("-")) & {"asan", "ubsan", "tsan", "msan", "lsan"})
+        or any(
+            str(get_preset_cache_variable(preset, var) or "").upper() in _CMAKE_TRUE
+            for var in (spec.sanitizer_cache_var, spec.tsan_cache_var)
+            if var
+        )
+        or "-fsanitize="
+        in str(get_preset_cache_variable(preset, "CMAKE_CXX_FLAGS") or "")
+    )
+    if build_type not in _OPTIMIZED_CONFIGS or has_sanitizer:
+        if any(value is not None for value in (march, mtune, lto_jobs)):
+            raise ValueError(
+                "CPU and LTO tuning require Release or RelWithDebInfo without sanitizers"
+            )
+        return {}, None
+
+    cfg, base = _OPTIMIZED_CONFIGS[build_type]
+    if march is not None and mtune is None:
+        arch = march.lower()
+        mtune = (
+            "generic"
+            if arch == "x86-64"
+            else "none"
+            if arch.startswith("x86-64-v")
+            else march
+        )
+    cpu_flags = [
+        f"-{kind}={value}"
+        for kind, value in (("march", march), ("mtune", mtune))
+        if value is not None and value.lower() != "none"
+    ]
+    lto_compile = []
+    lto_link = []
+    if lto_jobs is not None:
+        if get_preset_toolchain_name(preset, spec).startswith("clang-"):
+            if lto_jobs > 0:
+                lto_link.append(f"-Wl,--thinlto-jobs={lto_jobs}")
+        else:
+            flto = f"-flto={lto_jobs}" if lto_jobs > 0 else "-flto=auto"
+            lto_compile.append(flto)
+            lto_link.append(flto)
+    compile_flags = " ".join([base, *cpu_flags, *lto_compile])
+    link_flags = " ".join(lto_link)
+    definitions = {
+        f"CMAKE_C_FLAGS_{cfg}": compile_flags,
+        f"CMAKE_CXX_FLAGS_{cfg}": compile_flags,
+        f"CMAKE_EXE_LINKER_FLAGS_{cfg}": link_flags,
+        f"CMAKE_SHARED_LINKER_FLAGS_{cfg}": link_flags,
+        "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON" if lto_jobs is not None else "OFF",
+    }
+    ir_override = None
+    if spec.ir_probe_cache_var:
+        if lto_jobs is not None:
+            ir_override = False
+        elif (
+            value := get_preset_cache_variable(preset, spec.ir_probe_cache_var)
+        ) is not None:
+            ir_override = str(value).upper() in _CMAKE_TRUE
+    return definitions, ir_override
+
+
+def _tuning_matches(cache, definitions, explicit):
+    for key, expected in definitions.items():
+        actual = _read_cmake_cache_value(cache, key)
+        if key == "CMAKE_INTERPROCEDURAL_OPTIMIZATION":
+            if ((actual or "").upper() in _CMAKE_TRUE) != (expected == "ON"):
+                return False
+        elif (actual is not None or explicit) and (actual or "") != expected:
+            return False
+    return True
+
 
 def _ensure_configured(
     preset,
@@ -43,39 +127,74 @@ def _ensure_configured(
     *,
     build_dir=None,
     no_build=False,
+    reconfigure=False,
     components=None,
     env_flags=None,
+    march=None,
+    mtune=None,
+    lto_jobs=None,
 ):
+    if reconfigure and no_build:
+        raise ValueError("--reconfigure cannot be combined with --no-build")
     external = build_dir if build_dir is not None else os.environ.get("DO_BUILD_DIR")
     directory = configured_build_directory(
         external if external else PROJECT_ROOT / "build" / preset
     )
     cache = directory / "CMakeCache.txt"
+    cached = cache.is_file()
+    inside = directory.is_relative_to(PROJECT_ROOT.resolve())
+    explicit = any(value is not None for value in (march, mtune, lto_jobs))
+    if reconfigure and external and not cached and not inside:
+        raise ValueError(f"Cannot reconfigure an unowned build tree: {directory}")
+    if cached and external and not (reconfigure or explicit):
+        return directory
+
+    tuning, ir_override = _tuning_definitions(preset, spec, march, mtune, lto_jobs)
     requested = {
         spec.cmake_options[key]: value
         for key, value in (components or {}).items()
         if key in spec.cmake_options
     }
-    if cache.is_file():
-        enabled = {"ON", "TRUE", "1", "YES", "Y"}
-        configured = all(
-            (_read_cmake_cache_value(cache, key) or "").upper() in enabled
-            if value
-            else (_read_cmake_cache_value(cache, key) or "").upper() not in enabled
-            for key, value in requested.items()
-        )
-        if external or no_build or configured:
+    if ir_override is not None:
+        requested[spec.ir_probe_cache_var] = ir_override
+    drift = cached and not _tuning_matches(cache, tuning, explicit)
+    if cached:
+        if no_build:
             return directory
-        if not directory.is_relative_to(PROJECT_ROOT.resolve()):
+        if not reconfigure:
+            inputs = (
+                PROJECT_ROOT / "CMakePresets.json",
+                PROJECT_ROOT / "CMakeLists.txt",
+                *(PROJECT_ROOT / "cmake").glob("*.cmake"),
+            )
+            cache_time = cache.stat().st_mtime_ns
+            fresh_inputs = all(
+                path.stat().st_mtime_ns <= cache_time
+                for path in inputs
+                if path.exists()
+            )
+            components_match = all(
+                ((_read_cmake_cache_value(cache, key) or "").upper() in _CMAKE_TRUE)
+                == value
+                for key, value in requested.items()
+            )
+            identity_matches = all(
+                not (expected := get_preset_cache_variable(preset, key))
+                or expected == _read_cmake_cache_value(cache, key)
+                for key in ("CMAKE_BUILD_TYPE", "VCPKG_TARGET_TRIPLET")
+            )
+            if fresh_inputs and components_match and identity_matches and not drift:
+                return directory
+        if not external and not inside:
             raise ValueError(
                 f"Cannot reconfigure an implicit build tree outside this checkout: {directory}"
             )
     elif no_build:
         raise ValueError(f"No configured build directory: {directory}")
+
     env = prepare_build_environment(directory, spec, preset)
-    if env_flags:
-        for key, value in env_flags.items():
-            env[key] = f"{env.get(key, '')} {value}".strip()
+    for key, value in (env_flags or {}).items():
+        env[key] = f"{env.get(key, '')} {value}".strip()
     get_preset_toolchain_name(preset, spec)
     env.setdefault(
         "TOOLCHAIN_ROOT",
@@ -83,16 +202,20 @@ def _ensure_configured(
     )
     command = [
         "cmake",
+        *(("--fresh",) if reconfigure else ()),
         "--preset",
         preset,
         "-B",
         directory,
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    for variable, value in requested.items():
-        command.append(f"-D{variable}={'ON' if value else 'OFF'}")
+    command.extend(
+        f"-D{key}={'ON' if value else 'OFF'}" for key, value in requested.items()
+    )
     if variable := spec.vcpkg_concurrency_cache_var:
         command.append(f"-D{variable}={env['VCPKG_MAX_CONCURRENCY']}")
+    if explicit or drift:
+        command.extend(f"-D{key}={value}" for key, value in tuning.items())
     out.run_command(command, cwd=PROJECT_ROOT, env=env)
     return directory
 
@@ -133,19 +256,52 @@ def build_cmd(
     list_targets: bool = typer.Option(False, "--list"),
     all_targets: bool = typer.Option(False, "--all"),
     strip: bool = typer.Option(False, "--strip"),
+    reconfigure: _RECONFIGURE = False,
+    clean: bool = typer.Option(False, "--clean"),
+    tests: Annotated[bool | None, typer.Option("--tests/--no-tests")] = None,
+    bench: Annotated[bool | None, typer.Option("--bench/--no-bench")] = None,
+    march: Annotated[str | None, typer.Option("--march")] = None,
+    mtune: Annotated[str | None, typer.Option("--mtune")] = None,
+    lto_jobs: Annotated[int | None, typer.Option("--lto-jobs", min=0)] = None,
     verbose: _VERBOSE = False,
 ):
     """Build named targets or list the available target names."""
     targets = parse_targets(target)
-    if not targets and not list_targets and not all_targets:
-        raise ValueError("Select build targets with -t, --list, or --all")
+    if clean and list_targets:
+        raise ValueError("--clean cannot be combined with --list")
+    if strip and not targets and not all_targets:
+        raise ValueError("--strip requires -t or --all")
+    if not any((targets, list_targets, all_targets, clean)):
+        raise ValueError("Select build targets with -t, --list, --clean, or --all")
     if targets and all_targets:
         raise ValueError("Choose -t or --all")
     spec = load_repo_spec()
     name = _resolve_mode(
         spec, compiler, preset, debug, dev, sanitizer, relwithdebinfo, full, dpdk
     )
-    directory = _ensure_configured(name, ctx.obj, spec, build_dir=build_dir)
+    components = {
+        key: value
+        for key, value in (("tests", tests), ("bench", bench))
+        if value is not None
+    }
+    directory = _ensure_configured(
+        name,
+        ctx.obj,
+        spec,
+        build_dir=build_dir,
+        reconfigure=reconfigure,
+        components=components,
+        march=march,
+        mtune=mtune,
+        lto_jobs=lto_jobs,
+    )
+    if clean:
+        ctx.obj.run_command(
+            ["cmake", "--build", directory, "--target", "clean"],
+            env=prepare_build_environment(directory, spec, name),
+        )
+        if not targets and not all_targets:
+            return
     available = dict(list_ninja_targets(directory))
     unknown = set(targets) - available.keys()
     if unknown:

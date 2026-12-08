@@ -57,6 +57,7 @@ class RepoSpec:
     tsan_cache_var: str | None = None
     toolchain_cache_var: str | None = None
     vcpkg_concurrency_cache_var: str | None = None
+    ir_probe_cache_var: str | None = None
     supported_sanitizers: tuple[str, ...] = ("asan-ubsan",)
     supports_relwithdebinfo: bool = True
     supports_full_mode: bool = False
