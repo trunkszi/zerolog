@@ -5,6 +5,8 @@ import re
 import shlex
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Annotated, NamedTuple
 
@@ -26,10 +28,13 @@ from .preset import (
 from .utils import (
     _BUILD_DIR,
     _JOBS,
+    _RECONFIGURE,
     _TARGETS,
     PROJECT_ROOT,
     _cpp_files,
+    changed_cpp_files,
     find_clang_tool,
+    get_build_concurrency,
     parse_targets,
     prepare_build_environment,
     resolve_user_path,
@@ -256,25 +261,42 @@ def tidy_cmd(
     dpdk: _DPDK = False,
     parallel: _JOBS = None,
     all_targets: bool = typer.Option(False, "--all"),
+    incremental: bool = typer.Option(False, "--incremental"),
+    fix: bool = typer.Option(False, "--fix"),
+    reconfigure: _RECONFIGURE = False,
 ):
     """Analyze translation units selected by paths or targets."""
     targets = parse_targets(target)
-    if not targets and not paths and not all_targets:
-        raise ValueError("Select source paths, -t targets, or --all")
-    if all_targets and (paths or targets):
-        raise ValueError("Choose paths or targets, or --all")
+    if not any((targets, paths, incremental, all_targets)):
+        raise ValueError("Select source paths, -t targets, --incremental, or --all")
+    if all_targets and any((paths, targets, incremental)):
+        raise ValueError("Choose paths, -t targets, or --incremental, or --all")
     spec = load_repo_spec()
-    tool = find_clang_tool("clang-tidy", spec)
-    if tool is None:
-        raise ValueError("clang-tidy is unavailable")
+    path_set = {p.resolve() for p in _cpp_files(paths)} if paths else set()
+    changed = None
+    if incremental:
+        roots = (
+            [resolve_user_path(path) for path in paths]
+            if paths
+            else [
+                PROJECT_ROOT / name
+                for name in spec.format_roots
+                if (PROJECT_ROOT / name).is_dir()
+            ]
+        )
+        changed = set(changed_cpp_files(roots))
+        if not changed:
+            ctx.obj.info("No changed C++ files found")
+            return
     name = _resolve_mode(
         spec, compiler, preset, debug, dev, sanitizer, relwithdebinfo, full, dpdk
     )
-    directory = _ensure_configured(name, ctx.obj, spec, build_dir=build_dir)
+    directory = _ensure_configured(
+        name, ctx.obj, spec, build_dir=build_dir, reconfigure=reconfigure
+    )
     database = directory / "compile_commands.json"
     if not database.is_file():
         raise ValueError(f"Compilation database does not exist: {database}")
-    path_set = {p.resolve() for p in _cpp_files(paths)} if paths else set()
     explicit_files = {
         path for value in paths or () if (path := resolve_user_path(value)).is_file()
     }
@@ -292,7 +314,9 @@ def tidy_cmd(
             entry.get("output") or entry.get("command") or " ".join(entry["arguments"])
         )
         owner_name = owner[1] if owner else None
-        if paths and source not in path_set:
+        if (paths and source not in path_set) or (
+            changed is not None and source not in changed
+        ):
             continue
         if targets and owner_name not in targets:
             continue
@@ -304,13 +328,20 @@ def tidy_cmd(
         if owner_name:
             matched_targets.add(owner_name)
         selected.append((source, entry))
-    if missing := set(targets) - matched_targets:
+    if not incremental and (missing := set(targets) - matched_targets):
         raise ValueError(f"No translation units for: {', '.join(sorted(missing))}")
     if not selected:
+        if incremental:
+            ctx.obj.info("No changed translation units selected")
+            return
         raise ValueError("No translation units selected")
+    tool = find_clang_tool("clang-tidy", spec)
+    if tool is None:
+        raise ValueError("clang-tidy is unavailable")
+    sources = sorted({source for source, _ in selected})
+    jobs = 1 if fix else min(get_build_concurrency(spec, parallel), len(sources))
     env = prepare_build_environment(directory, spec, name)
-    if parallel is not None:
-        env["OMP_NUM_THREADS"] = str(parallel)
+    env["OMP_NUM_THREADS"] = "1" if fix or jobs > 1 else str(parallel or 1)
     ctx.obj.run_command([tool, "--verify-config"], cwd=PROJECT_ROOT, env=env)
     with tempfile.TemporaryDirectory(prefix="tidy-", dir=directory) as temporary:
         scratch = Path(temporary)
@@ -329,12 +360,22 @@ def tidy_cmd(
             command["arguments"] = [flag for flag in arguments if flag not in removed]
             commands.append(command)
         (scratch / database.name).write_text(json.dumps(commands))
-        for source in sorted({source for source, _ in selected}):
-            ctx.obj.info(f"Checking {source}")
-            result = _run_tidy(tool, [source, "-p", scratch, *extra], env)
-            if failure := _tidy_failure(
-                result.returncode, result.stdout, capable=capable
-            ):
-                raise RuntimeError(f"clang-tidy failed for {source}:\n{failure}")
+        tidy_extra = [*extra, *(("--fix",) if fix else ())]
+
+        def run(source):
+            return _run_tidy(tool, [source, "-p", scratch, *tidy_extra], env)
+
+        with ExitStack() as stack:
+            if jobs > 1:
+                workers = stack.enter_context(ThreadPoolExecutor(max_workers=jobs))
+                results = workers.map(run, sources)
+            else:
+                results = map(run, sources)
+            for source, result in zip(sources, results, strict=True):
+                ctx.obj.info(f"Checking {source}")
+                if failure := _tidy_failure(
+                    result.returncode, result.stdout, capable=capable
+                ):
+                    raise RuntimeError(f"clang-tidy failed for {source}:\n{failure}")
         if not capable:
             ctx.obj.warning("Excluded P2996 diagnostics unsupported by clang-tidy")
