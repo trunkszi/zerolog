@@ -1,1 +1,3 @@
-"""Build and verification commands for zerolog."""
+"""Shared development commands."""
+
+__all__: tuple[str, ...] = ()

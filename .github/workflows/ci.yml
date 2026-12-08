@@ -48,9 +48,9 @@ jobs:
         if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.14"
+          python-version: "3.12"
           enable-cache: true
-          cache-dependency-glob: zerolog
+          cache-dependency-glob: scripts/cli/uv.lock
       - name: Cache prebuilt toolchains
         if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
@@ -66,25 +66,27 @@ jobs:
       - name: Configure manifest dependencies
         run: |
           cmake -DZEROLOG_TOOLCHAIN_NAME="clang-glibc" -DZEROLOG_BUILD_TESTS=ON -P cmake/ZerologToolchain.cmake
-          mkdir -p "build/clang-glibc-release/tmp"
-          cmake --preset "clang-glibc-release" -DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}"
-          triplet=$(sed -n 's/^VCPKG_TARGET_TRIPLET:.*=//p' "build/clang-glibc-release/CMakeCache.txt")
-          echo "CMAKE_PREFIX_PATH=${{ github.workspace }}/build/clang-glibc-release/vcpkg_installed/${triplet}" >> "${GITHUB_ENV}"
+          mkdir -p "build/clang-glibc-debug/tmp"
+          cmake --preset "clang-glibc-debug" -DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}"
+          triplet=$(sed -n 's/^VCPKG_TARGET_TRIPLET:.*=//p' "build/clang-glibc-debug/CMakeCache.txt")
+          echo "CMAKE_PREFIX_PATH=${{ github.workspace }}/build/clang-glibc-debug/vcpkg_installed/${triplet}" >> "${GITHUB_ENV}"
       - name: CLI unit tests
         run: |
-          python3 tests/support/gate_audit_test.py
-          python3 tests/support/tidy_audit_test.py
-          python3 tests/e2e/tier2_audit_test.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tests/support/gate_audit_test.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tests/support/tidy_audit_test.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -B tests/e2e/tier2_audit_test.py
+          PYTHONDONTWRITEBYTECODE=1 uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
+          ./do build --list --preset clang-glibc-debug
       - name: Check formatting
-        run: ./zerolog format --check
+        run: ./do format --check
       - name: Clang-tidy
         run: |
           clang-tidy-23 --version
           clang-tidy-23 --verify-config
-          ./zerolog tidy --preset clang-glibc-release
+          ./do tidy --preset clang-glibc-debug --all
 
   release-and-verify:
-    name: release ${{ matrix.toolchain }}
+    name: debug ${{ matrix.toolchain }}
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 120
     strategy:
@@ -110,9 +112,9 @@ jobs:
         if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.14"
+          python-version: "3.12"
           enable-cache: true
-          cache-dependency-glob: zerolog
+          cache-dependency-glob: scripts/cli/uv.lock
       - name: Cache prebuilt toolchains
         if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
@@ -128,22 +130,22 @@ jobs:
       - name: Configure manifest dependencies
         run: |
           cmake -DZEROLOG_TOOLCHAIN_NAME="${{ matrix.toolchain }}" -DZEROLOG_BUILD_TESTS=ON -P cmake/ZerologToolchain.cmake
-          mkdir -p "build/${{ matrix.toolchain }}-release/tmp"
-          cmake --preset "${{ matrix.toolchain }}-release" -DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}"
-          triplet=$(sed -n 's/^VCPKG_TARGET_TRIPLET:.*=//p' "build/${{ matrix.toolchain }}-release/CMakeCache.txt")
-          echo "CMAKE_PREFIX_PATH=${{ github.workspace }}/build/${{ matrix.toolchain }}-release/vcpkg_installed/${triplet}" >> "${GITHUB_ENV}"
-      - name: Release tests and verify
+          mkdir -p "build/${{ matrix.toolchain }}-debug/tmp"
+          cmake --preset "${{ matrix.toolchain }}-debug" -DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}"
+          triplet=$(sed -n 's/^VCPKG_TARGET_TRIPLET:.*=//p' "build/${{ matrix.toolchain }}-debug/CMakeCache.txt")
+          echo "CMAKE_PREFIX_PATH=${{ github.workspace }}/build/${{ matrix.toolchain }}-debug/vcpkg_installed/${triplet}" >> "${GITHUB_ENV}"
+      - name: Debug tests and verify
         run: |
           if [[ -r /proc/sys/kernel/io_uring_disabled && "$(cat /proc/sys/kernel/io_uring_disabled)" != "0" ]]; then
             sudo sysctl -w kernel.io_uring_disabled=0
           fi
           ulimit -l unlimited 2>/dev/null || true
-          ./zerolog test --preset "${{ matrix.toolchain }}-release"
-          ./zerolog verify --tier 1 --preset "${{ matrix.toolchain }}-release"
+          ./do test --preset "${{ matrix.toolchain }}-debug" --all
+          ./do verify tier1 --preset "${{ matrix.toolchain }}-debug" --all
       - name: Verify installed CMake package consumer
         run: |
           set -euo pipefail
-          preset="${{ matrix.toolchain }}-release"
+          preset="${{ matrix.toolchain }}-debug"
           prefix="${RUNNER_TEMP}/zerolog-prefix"
           compiler="$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "build/${preset}/CMakeCache.txt")"
           test -n "${compiler}" && test -x "${compiler}"
@@ -185,7 +187,7 @@ jobs:
             -DCMAKE_CXX_COMPILER="${compiler}" \
             -DCMAKE_EXE_LINKER_FLAGS="${linker_flags}" \
             -DCMAKE_PREFIX_PATH="${prefix};${CMAKE_PREFIX_PATH}" \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Debug
           cmake --build "${consumer}/build" --target consumer
           "${consumer}/build/consumer"
 
@@ -220,9 +222,9 @@ jobs:
         if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.14"
+          python-version: "3.12"
           enable-cache: true
-          cache-dependency-glob: zerolog
+          cache-dependency-glob: scripts/cli/uv.lock
       - name: Cache prebuilt toolchains
         if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
@@ -248,7 +250,7 @@ jobs:
             sudo sysctl -w kernel.io_uring_disabled=0
           fi
           ulimit -l unlimited 2>/dev/null || true
-          ./zerolog test --preset "${{ matrix.preset }}"
+          ./do test --preset "${{ matrix.preset }}" --all
       - name: Verify installed CMake package consumer
         run: |
           set -euo pipefail
@@ -294,6 +296,6 @@ jobs:
             -DCMAKE_CXX_COMPILER="${compiler}" \
             -DCMAKE_EXE_LINKER_FLAGS="${linker_flags}" \
             -DCMAKE_PREFIX_PATH="${prefix};${CMAKE_PREFIX_PATH}" \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Debug
           cmake --build "${consumer}/build" --target consumer
           "${consumer}/build/consumer"
