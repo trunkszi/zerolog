@@ -279,16 +279,10 @@ def test_target_first_json(cmd):
 
 
 def test_test_command_guards_fixture_and_empty_case(monkeypatch, tmp_path, policy):
-    main = {
-        "name": "fast",
-        "command": [str(tmp_path / "fast")],
-        "properties": [{"name": "FIXTURES_REQUIRED", "value": ["prepare"]}],
-    }
-    fixture = {
-        "name": "fixture",
-        "command": [str(tmp_path / "fixture")],
-        "properties": [{"name": "FIXTURES_SETUP", "value": ["prepare"]}],
-    }
+    main = {"name": "fast", "command": [str(tmp_path / "fast")],
+            "properties": [{"name": "FIXTURES_REQUIRED", "value": ["prepare"]}]}
+    fixture = {"name": "fixture", "command": [str(tmp_path / "fixture")],
+               "properties": [{"name": "FIXTURES_SETUP", "value": ["prepare"]}]}
     monkeypatch.setattr(cmd_test, "_ensure_configured", lambda *a, **kw: tmp_path)
     monkeypatch.setattr(preset, "load_available_presets", lambda: {"clang-glibc-release"})
     monkeypatch.setattr(cmd_test, "list_ctest_targets", lambda *args: [main, fixture] if len(args) == 1 else [main])
@@ -529,8 +523,14 @@ _HIDDEN_REFLECTION_NOTES = (
     "include/math/bridge.h:80:3: error: expected expression [clang-diagnostic-error]\n"
     "include/math/sample_layout.h:23:3: note: in instantiation requested here\n"
     "include/math/bridge.h:85:3: error: no viable overload for 'BufferExtent' [clang-diagnostic-error]\n"
-    "check.cc:101:3: error: call to consteval function 'math::Build<SampleLayout>' is not a constant expression [clang-diagnostic-error]\n"
-    "check.cc:101:3: error: constexpr variable 'result' must be initialized by a constant expression [clang-diagnostic-error]\n"
+    "check.cc:101:16: error: constexpr variable 'deduced' must be initialized by a constant expression\n"
+    "check.cc:103:5: error: static assertion expression is not an integral constant expression\n"
+    "check.cc:102:16: note: declared here\n"
+    "check.cc:102:16: error: constexpr variable 'derived' must be initialized by a constant expression\n"
+    "check.cc:101:16: note: declared here\n"
+    "check.cc:104:5: error: static assertion expression is not an integral constant expression\n"
+    "check.cc:101:16: note: declared here\n"
+    "check.cc:101:35: error: call to consteval function 'math::Build<SampleLayout>' is not a constant expression\n"
     "check.cc:230:3: error: constexpr variable 'BufferExtent' must be initialized by a constant expression [clang-diagnostic-error]\n"
     "other.h:48:3: error: static assertion expression is not an integral constant expression [clang-diagnostic-error]\n"
     "   48 | static_assert(math::slots > 0);\n"
@@ -538,7 +538,7 @@ _HIDDEN_REFLECTION_NOTES = (
 )
 
 
-def test_tidy_tracks_symbols_without_notes():
+def test_tidy_traces_constant_expression_declarations():
     assert cmd_tidy._tidy_failure(1, _HIDDEN_REFLECTION_NOTES, capable=False) == ""
 
 
@@ -549,7 +549,10 @@ def test_tidy_tracks_symbols_without_notes():
         "include/math/sample_layout.h:19:1: error: use of undeclared identifier 'oops' [clang-diagnostic-error]",
         "include/math/sample_layout.h:30:1: error: redefinition of 'SampleLayout' [clang-diagnostic-error]",
         "include/math/sample_layout.h:30:1: warning: use nullptr [modernize-use-nullptr]",
-        "check.cc:101:4: error: constexpr variable 'unrelated' must be initialized by a constant expression [clang-diagnostic-error]",
+        "check.cc:110:4: error: constexpr variable 'unrelated' must be initialized by a constant expression [clang-diagnostic-error]",
+        "check.cc:112:5: error: static assertion expression is not an integral constant expression",
+        "check.cc:101:16: error: no member named 'bogus' in 'Widget'",
+        "check.cc:113:8: error: no member named 'other' in 'Widget'",
         "other.cc:45:1: error: no matching function for call to 'SampleLayoutSuffix' [clang-diagnostic-error]",
         "clang-tidy: error: unsupported option -foo",
         "clang-tidy: error: no such file or directory: source.cc",
@@ -557,7 +560,11 @@ def test_tidy_tracks_symbols_without_notes():
     ],
 )
 def test_tidy_keeps_unrelated_diagnostics(diagnostic):
-    assert diagnostic in cmd_tidy._tidy_failure(1, _HIDDEN_REFLECTION_NOTES + diagnostic, capable=False)
+    bad = "check.cc:110:4: error: constexpr variable 'unrelated' must be initialized by a constant expression"
+    notes = {"check.cc:112": f"\ncheck.cc:110:4: note: declared here\n{bad}\n  110 | constexpr int unrelated = runtime();",
+             "check.cc:113": "\ncheck.cc:101:16: note: declared here"}
+    failure = cmd_tidy._tidy_failure(1, _HIDDEN_REFLECTION_NOTES + diagnostic + notes.get(diagnostic[:12], ""), capable=False)
+    assert diagnostic in failure and (not diagnostic.startswith("check.cc:112") or bad in failure)
 
 
 def test_prebuild_targets_follow_ctest_commands(monkeypatch, tmp_path):
@@ -624,12 +631,8 @@ def test_build_tuning_and_cache_reset(monkeypatch, tmp_path, policy):
         assert defs["CMAKE_CXX_FLAGS_RELWITHDEBINFO"] == "-O2 -g -DNDEBUG -mtune=generic"
     defs, _ = cmd_build._tuning_definitions("clang-release", spec, march="znver5", mtune="generic")
     assert defs[flags].endswith("-march=znver5 -mtune=generic")
-    for compiler, jobs, link in [
-        ("clang", 4, "-Wl,--thinlto-jobs=4"),
-        ("clang", 0, ""),
-        ("gcc", 4, "-flto=4"),
-        ("gcc", 0, "-flto=auto"),
-    ]:
+    tunes = [("clang", 4, "-Wl,--thinlto-jobs=4"), ("clang", 0, ""), ("gcc", 4, "-flto=4"), ("gcc", 0, "-flto=auto")]
+    for compiler, jobs, link in tunes:
         defs, ir = cmd_build._tuning_definitions(f"{compiler}-release", spec, lto_jobs=jobs)
         assert defs["CMAKE_EXE_LINKER_FLAGS_RELEASE"] == defs["CMAKE_SHARED_LINKER_FLAGS_RELEASE"] == link
         assert defs[flags] == ("-O3 -DNDEBUG " + link if compiler == "gcc" else "-O3 -DNDEBUG")
@@ -651,13 +654,8 @@ def test_build_tuning_and_cache_reset(monkeypatch, tmp_path, policy):
     commands = Commands()
     configure = cmd_build._ensure_configured
     cache = directory / "CMakeCache.txt"
-    expected = {
-        "CMAKE_HOME_DIRECTORY": str(tmp_path),
-        "CMAKE_BUILD_TYPE": "Release",
-        "VCPKG_TARGET_TRIPLET": "test-triplet",
-        "ENABLE_IR": "ON",
-        flags: "-O3 -DNDEBUG",
-    }
+    expected = {"CMAKE_HOME_DIRECTORY": str(tmp_path), "CMAKE_BUILD_TYPE": "Release",
+                "VCPKG_TARGET_TRIPLET": "test-triplet", "ENABLE_IR": "ON", flags: "-O3 -DNDEBUG"}
     cache.write_text("".join(f"{key}:STRING={value}\n" for key, value in expected.items()))
     assert configure("clang-release", commands, spec) == directory and not commands.calls
     source = tmp_path / "CMakeLists.txt"
