@@ -23,7 +23,6 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  CMAKE_BUILD_PARALLEL_LEVEL: "8"
   CLT_VCPKG_OVERLAY_REF: "88af27a10f434f1092aefa0e19afc4816611962c"
 
 jobs:
@@ -142,7 +141,11 @@ jobs:
       - name: Set up vcpkg and overlay ports
         env:
           CI_PAT: ${{ secrets.CI_PAT }}
-        run: bash .github/scripts/setup-ci-deps.sh
+        run: |
+          n="$(nproc)"
+          jobs=$(( n > 32 ? 32 : n ))
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$jobs" >> "$GITHUB_ENV"
+          bash .github/scripts/setup-ci-deps.sh
       - name: Configure manifest dependencies
         run: |
           cmake -DZEROLOG_TOOLCHAIN_NAME="clang-glibc" -DZEROLOG_BUILD_TESTS=ON -P cmake/ZerologToolchain.cmake
@@ -211,7 +214,11 @@ jobs:
       - name: Set up vcpkg and overlay ports
         env:
           CI_PAT: ${{ secrets.CI_PAT }}
-        run: bash .github/scripts/setup-ci-deps.sh
+        run: |
+          n="$(nproc)"
+          jobs=$(( n > 32 ? 32 : n ))
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$jobs" >> "$GITHUB_ENV"
+          bash .github/scripts/setup-ci-deps.sh
       - name: Configure manifest dependencies
         run: |
           cmake -DZEROLOG_TOOLCHAIN_NAME="${{ matrix.toolchain }}" -DZEROLOG_BUILD_TESTS=ON -P cmake/ZerologToolchain.cmake
@@ -355,7 +362,11 @@ jobs:
       - name: Set up vcpkg and overlay ports
         env:
           CI_PAT: ${{ secrets.CI_PAT }}
-        run: bash .github/scripts/setup-ci-deps.sh
+        run: |
+          n="$(nproc)"
+          jobs=$(( n > 32 ? 32 : n ))
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$jobs" >> "$GITHUB_ENV"
+          bash .github/scripts/setup-ci-deps.sh
       - name: Configure manifest dependencies
         run: |
           cmake -DZEROLOG_TOOLCHAIN_NAME="${{ matrix.toolchain }}" -DZEROLOG_BUILD_TESTS=ON -P cmake/ZerologToolchain.cmake
