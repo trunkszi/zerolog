@@ -721,3 +721,75 @@ def test_tidy_keeps_unrelated_diagnostics(diagnostic):
     assert diagnostic in _tidy_failure(
         1, _HIDDEN_REFLECTION_NOTES + diagnostic, capable=False
     )
+
+
+def test_prebuild_targets_follow_ctest_commands(monkeypatch, tmp_path):
+    (tmp_path / "build.ninja").touch()
+    probe_inputs = {".", "probes/p.cc", "probes/p.cc.o", "probes/p.ll"}
+    inputs = {
+        "all": probe_inputs | {"named_audit"},
+        "probe_audit": probe_inputs,
+        "named_audit": {"."},
+        "negative_compile": {".", "negative/bad.cc", "negative/bad.cc.o"},
+        "empty_audit": {"."},
+    }
+    queried = []
+
+    def capture(command):
+        assert command[:5] == ["ninja", "-C", tmp_path, "-t", "inputs"]
+        target = command[-1]
+        queried.append(target)
+        return "\n".join(sorted(inputs[target]))
+
+    monkeypatch.setattr(cmd_test, "_capture", capture, raising=False)
+    names = (
+        "renamed_test",
+        "actual_target",
+        "cold_test",
+        "probe_audit",
+        "named_audit",
+        "negative_compile",
+        "empty_audit",
+    )
+    monkeypatch.setattr(
+        cmd_test, "list_ninja_targets", lambda _: [(n, "") for n in names]
+    )
+    executable = tmp_path / "bin" / "custom-output"
+    monkeypatch.setattr(
+        cmd_test, "ninja_executable_map", lambda _: {"actual_target": executable}
+    )
+    tests = [
+        {"name": "renamed_test", "command": [str(executable)]},
+        {"name": "cold_test", "command": []},
+        {"name": "cold_test", "command": ["NOT_AVAILABLE"]},
+        {"name": "probe_audit", "command": [sys.executable, "check.py"]},
+        {"name": "named_audit", "command": [sys.executable, "check.py"]},
+        {
+            "name": "negative_compile",
+            "command": ["/usr/bin/cmake", "-P", "negative.cmake"],
+        },
+        {"name": "empty_audit", "command": [sys.executable, "check.py"]},
+        {"name": "external_only", "command": [sys.executable, "check.py"]},
+    ]
+    assert cmd_test._test_build_targets(tests, tmp_path) == [
+        "actual_target",
+        "cold_test",
+        "probe_audit",
+        "named_audit",
+    ]
+    assert queried == [
+        "all",
+        "probe_audit",
+        "named_audit",
+        "negative_compile",
+        "empty_audit",
+    ]
+
+
+def test_cold_ctest_without_target_reports_selection_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(cmd_test, "list_ninja_targets", lambda _: [])
+    monkeypatch.setattr(cmd_test, "ninja_executable_map", lambda _: {})
+    with pytest.raises(
+        ValueError, match="No build target or command for CTest test 'missing'"
+    ):
+        cmd_test._test_build_targets([{"name": "missing", "command": []}], tmp_path)
