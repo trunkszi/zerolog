@@ -307,14 +307,11 @@ def test_test_command_guards_fixture_and_empty_case(monkeypatch, tmp_path, polic
     built = []
     commands = Commands()
     monkeypatch.setattr(cmd_test, "_build_targets", lambda *args: built.extend(args[4]))
-    monkeypatch.setattr(
-        "cli.app.Output",
-        type(
-            "RecordingOutput",
-            (Commands,),
-            {"__init__": lambda self, fmt=OutputFormat.text: setattr(self, "calls", commands.calls)},
-        ),
-    )
+    class RecordingOutput(Commands):
+        def __init__(self, fmt=OutputFormat.text):
+            self.calls = commands.calls
+
+    monkeypatch.setattr("cli.app.Output", RecordingOutput)
     (tmp_path / "fast").touch()
     result = CliRunner().invoke(app, ["test", "-t", "fast", "--case", "No.Test"])
     assert isinstance(result.exception, ValueError) and "zero cases" in str(result.exception)
@@ -403,9 +400,7 @@ def test_command_option_whitelist():
 
     register()
     command = get_command(app)
-    mode_options = (
-        "--build-dir --preset -c --compiler -d --debug --dev -s --sanitizer --relwithdebinfo --full --dpdk -j --parallel"
-    )
+    mode_options = "--build-dir --preset -c --compiler -d --debug --dev -s --sanitizer --relwithdebinfo --full --dpdk -j --parallel"
     modes = set(mode_options.split())
     target = {"-t", "--target"}
     reconfigure = {"-r", "--reconfigure"}
@@ -462,11 +457,9 @@ _REFLECTION_DIAGNOSTICS = (
 
 
 def test_tidy_accepts_reflection_cascade():
-    from cli.cmd_tidy import _tidy_failure
-
-    assert _tidy_failure(1, _REFLECTION_DIAGNOSTICS, capable=False) == ""
-    assert _tidy_failure(1, "x.h:2:1: fatal error: 'meta' file not found", capable=False) == ""
-    assert _tidy_failure(1, _REFLECTION_DIAGNOSTICS, capable=True)
+    assert cmd_tidy._tidy_failure(1, _REFLECTION_DIAGNOSTICS, capable=False) == ""
+    assert cmd_tidy._tidy_failure(1, "x.h:2:1: fatal error: 'meta' file not found", capable=False) == ""
+    assert cmd_tidy._tidy_failure(1, _REFLECTION_DIAGNOSTICS, capable=True)
 
 
 @pytest.mark.parametrize(
@@ -482,11 +475,9 @@ def test_tidy_accepts_reflection_cascade():
     ],
 )
 def test_tidy_blocks_unrelated_failures(diagnostic):
-    from cli.cmd_tidy import _tidy_failure
-
-    assert _tidy_failure(1, _REFLECTION_DIAGNOSTICS + diagnostic, capable=False)
-    assert _tidy_failure(-11, _REFLECTION_DIAGNOSTICS, capable=False)
-    assert _tidy_failure(0, "x.h:2:1: fatal error: 'meta' file not found", capable=True)
+    assert cmd_tidy._tidy_failure(1, _REFLECTION_DIAGNOSTICS + diagnostic, capable=False)
+    assert cmd_tidy._tidy_failure(-11, _REFLECTION_DIAGNOSTICS, capable=False)
+    assert cmd_tidy._tidy_failure(0, "x.h:2:1: fatal error: 'meta' file not found", capable=True)
 
 
 @pytest.mark.parametrize("fmt", [OutputFormat.text, OutputFormat.json])
@@ -548,9 +539,7 @@ _HIDDEN_REFLECTION_NOTES = (
 
 
 def test_tidy_tracks_symbols_without_notes():
-    from cli.cmd_tidy import _tidy_failure
-
-    assert _tidy_failure(1, _HIDDEN_REFLECTION_NOTES, capable=False) == ""
+    assert cmd_tidy._tidy_failure(1, _HIDDEN_REFLECTION_NOTES, capable=False) == ""
 
 
 @pytest.mark.parametrize(
@@ -568,9 +557,7 @@ def test_tidy_tracks_symbols_without_notes():
     ],
 )
 def test_tidy_keeps_unrelated_diagnostics(diagnostic):
-    from cli.cmd_tidy import _tidy_failure
-
-    assert diagnostic in _tidy_failure(1, _HIDDEN_REFLECTION_NOTES + diagnostic, capable=False)
+    assert diagnostic in cmd_tidy._tidy_failure(1, _HIDDEN_REFLECTION_NOTES + diagnostic, capable=False)
 
 
 def test_prebuild_targets_follow_ctest_commands(monkeypatch, tmp_path):
@@ -592,7 +579,7 @@ def test_prebuild_targets_follow_ctest_commands(monkeypatch, tmp_path):
         return "\n".join(sorted(inputs[target]))
 
     monkeypatch.setattr(cmd_test, "_capture", capture, raising=False)
-    names = ("renamed_test", "actual_target", "cold_test", "probe_audit", "named_audit", "negative_compile", "empty_audit")
+    names = set(inputs) - {"all"} | {"renamed_test", "actual_target", "cold_test"}
     monkeypatch.setattr(cmd_test, "list_ninja_targets", lambda _: [(n, "") for n in names])
     executable = tmp_path / "bin" / "custom-output"
     monkeypatch.setattr(cmd_test, "ninja_executable_map", lambda _: {"actual_target": executable})
@@ -776,3 +763,38 @@ def test_incremental_empty_and_tidy_fix_is_serial(monkeypatch, tmp_path, policy)
     monkeypatch.setattr(cmd_tidy, "changed_cpp_files", lambda _: [tmp_path / "only.hpp"])
     result = CliRunner().invoke(app, ["tidy", "--incremental"])
     assert result.exit_code == 0 and "No changed translation units" in result.output
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_tidy_follows_annotated_declarations_and_reexports(tmp_path, monkeypatch, on_disk):
+    monkeypatch.setattr(cmd_tidy, "PROJECT_ROOT", tmp_path)
+    pool, layout = tmp_path / "pool_index.hpp", tmp_path / "entry.hpp"
+    annotation = "class[[= Annotation{}]] OptionalPoolIndex {"
+    if on_disk:
+        pool.write_text("\n" * 29 + annotation)
+        annotation = "class[[= Annotation{"
+    layout.write_text("struct[[= Annotation{\n    1}]] SampleCli {\n};\n")
+    diagnostics = (
+        f"{pool}:30:1: error: expected expression\n  30 | {annotation}\n"
+        f"{layout.name}:0:1: error: expected expression\n  1 | struct[[= Annotation{{\n"
+        "primitives.hpp:214:1: error: no member named 'OptionalPoolIndex' in namespace 'infra'\n"
+        "client.hpp:3:1: error: no type named 'FinalIndex' in 'Adapter<PublicIndex>'\n"
+        "primitives.hpp:137:1: error: no member named 'OptionalPoolIndex' in namespace 'infra::mem'\n"
+        "bridge.hpp:4:1: error: no type named 'PublicIndex' in 'Adapter<OptionalPoolIndex>'\n"
+        "cli.hpp:4:1: error: no member named 'SampleCli' in namespace 'api'\n"
+    )
+    assert cmd_tidy._tidy_failure(1, diagnostics, capable=False) == ""
+    unrelated = "other.hpp:5:1: error: no member named 'bar' in namespace 'other'"
+    assert cmd_tidy._tidy_failure(1, diagnostics + unrelated, capable=False) == unrelated
+
+
+@pytest.mark.parametrize("error", [
+    "no member named 'bogus' in 'Box<T>'", "no member named 'bogus' in 'Box<TypeParam>'",
+    "no member named 'size' in 'Widget'",
+    "use of undeclared identifier 'frobnicate'\n  9 | return buf.size();",
+])
+def test_tidy_rejects_unrelated_diagnostics_with_shared_tokens(error):
+    reflection = ("holder.hpp:1:1: error: expected expression\n  1 | template <class T, class TypeParam> struct[[= Tag{}]] Holder {\n"
+                  "holder.hpp:2:1: error: no member named 'size' in 'Holder'\n")
+    unrelated = f"other.cc:9:5: error: {error}"
+    assert cmd_tidy._tidy_failure(1, reflection + unrelated, capable=False) == unrelated.splitlines()[0]

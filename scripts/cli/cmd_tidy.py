@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from itertools import islice
 from pathlib import Path
 from typing import Annotated, NamedTuple
 
@@ -65,24 +66,30 @@ _REDEFINITION = re.compile(r"\bredefinition of\b")
 _QUOTED = re.compile(r"'([^']+)'")
 _QUALIFIED = re.compile(r"\b[a-z_]\w*::[A-Za-z_]\w*")
 _QUOTED_IDENTIFIER = re.compile(r"[A-Z]\w*|(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+")
-_COMMON_WORDS = frozenset(
-    [
-        "error",
-        "warning",
-        "const",
-        "constexpr",
-        "consteval",
-        "static",
-        "auto",
-        "bool",
-        "char",
-        "void",
-        "type",
-        "value",
-        "name",
-        "std",
-    ]
+_DECLARATION_END = re.compile(r"\[\[.*?\]\]|([;{])", re.DOTALL)
+_SOURCE_GUTTER = re.compile(r"^\s*\d+\s*\|", re.MULTILINE)
+_DECLARATION = re.compile(
+    r"\b(?:class|struct|enum(?:\s+(?:class|struct))?|union|concept)\s*"
+    r"\[\[.*?\]\]\s*([A-Za-z_]\w*)"
+    r"|\busing\s+(?:::)?(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)",
+    re.DOTALL,
 )
+_MISSING_EXPORT = re.compile(r"\bno (?:member|type) named '([A-Za-z_]\w*)'")
+_CPP_KEYWORDS = (
+    "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t "
+    "char16_t char32_t class compl concept const consteval constexpr constinit const_cast "
+    "continue co_await co_return co_yield decltype default delete do double dynamic_cast "
+    "else enum explicit export extern false final float for friend goto if import inline int "
+    "long module mutable namespace new noexcept not not_eq nullptr operator or or_eq override "
+    "private protected public register reinterpret_cast requires return short signed sizeof "
+    "static static_assert static_cast struct switch template this thread_local throw true "
+    "try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq"
+)
+_COMMON_WORDS = frozenset({
+    "error", "warning", "const", "constexpr", "consteval", "static", "auto",
+    "bool", "char", "void", "type", "value", "name", "std",
+})
+_DECLARATION_KEYWORDS = _COMMON_WORDS | frozenset(_CPP_KEYWORDS.split())
 _GENERIC_DIRECTORIES = frozenset(
     ("", ".", "include", "src", "tests", "benches", "core", "detail", "v1")
 )
@@ -112,6 +119,25 @@ def _diagnostic_blocks(output):
         yield current
 
 
+def _is_poison_candidate(name):
+    return (
+        len(name) >= 4
+        and _QUOTED_IDENTIFIER.fullmatch(name) is not None
+        and name.lower() not in _DECLARATION_KEYWORDS
+    )
+
+
+def _declared_symbols(text):
+    text = _SOURCE_GUTTER.sub("", text)
+    # Braces inside an annotation do not end the declaration.
+    end = next((m.start() for m in _DECLARATION_END.finditer(text) if m[1]), len(text))
+    return {
+        name
+        for annotated, alias in _DECLARATION.findall(text[:end])
+        if _is_poison_candidate(name := annotated or alias)
+    }
+
+
 def _reflection_symbols(by_file, reflection_files):
     symbols = set()
     for file in reflection_files:
@@ -122,6 +148,14 @@ def _reflection_symbols(by_file, reflection_files):
         if source.parent.name not in _GENERIC_DIRECTORIES:
             symbols.add(f"{source.parent.name}::")
         for block in by_file[file]:
+            if block.direct:
+                symbols.update(_declared_symbols(block.evidence))
+                path = PROJECT_ROOT / source
+                if path.is_file():
+                    start = max(0, block.line - 1)
+                    with path.open(errors="replace") as stream:
+                        declaration = "".join(islice(stream, start, start + 12))
+                    symbols.update(_declared_symbols(declaration))
             symbols.update(_QUALIFIED.findall(block.evidence))
             for quoted in _QUOTED.findall(block.evidence):
                 if quoted.lower() not in _COMMON_WORDS and _QUOTED_IDENTIFIER.fullmatch(
@@ -129,6 +163,10 @@ def _reflection_symbols(by_file, reflection_files):
                 ):
                     symbols.add(quoted)
                 symbols.update(_QUALIFIED.findall(quoted))
+    return symbols
+
+
+def _symbol_pattern(symbols):
     patterns = [
         re.escape(symbol) + ("" if symbol.endswith("::") else r"(?!\w)")
         for symbol in sorted(symbols)
@@ -190,7 +228,25 @@ def _tidy_failure(status, output, *, capable):
         and any(block.notes & reflection_files for block in group)
     }:
         reflection_files.update(related)
-    poisoned = _reflection_symbols(by_file, reflection_files)
+    symbols = _reflection_symbols(by_file, reflection_files)
+    poisoned = _symbol_pattern(symbols)
+    # A failed re-export can hide the original declaration from its callers.
+    while (
+        exports := {
+            match[1]
+            for block in blocks
+            if (
+                block.file in reflection_files
+                or block.notes & reflection_files
+                or (poisoned is not None and poisoned.search(block.evidence))
+            )
+            and (match := _MISSING_EXPORT.search(block.message))
+            and _is_poison_candidate(match[1])
+        }
+        - symbols
+    ):
+        symbols.update(exports)
+        poisoned = _symbol_pattern(symbols)
 
     # Clang can report a failing consteval call and the resulting constexpr
     # initializer error separately at the exact same source location.
