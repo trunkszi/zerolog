@@ -11,3 +11,6 @@ compile_commands.json
 *.so
 __pycache__/
 *.pyc
+/scripts/cli/.venv/
+/scripts/cli/.pytest_cache/
+/scripts/cli/.ruff_cache/
