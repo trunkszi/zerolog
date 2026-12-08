@@ -4,7 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '23 3 * * 1'
   workflow_dispatch:
+    inputs:
+      full_suite:
+        description: Run full matrix and non-core tests
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -19,7 +27,79 @@ env:
   CLT_VCPKG_OVERLAY_REF: "88af27a10f434f1092aefa0e19afc4816611962c"
 
 jobs:
+  classify:
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    outputs:
+      full_suite: ${{ steps.paths.outputs.full_suite }}
+      run_cpp: ${{ steps.paths.outputs.run_cpp }}
+      cli_only: ${{ steps.paths.outputs.cli_only }}
+    steps:
+      - name: Checkout sources
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Classify changed paths
+        id: paths
+        env:
+          FULL_SUITE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          run_cpp=true
+          cli_only=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$FULL_SUITE" == false ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            changed=$(mktemp)
+            trap 'rm -f "$changed"' EXIT
+            git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$changed"
+            mapfile -d '' -t paths < "$changed"
+            if (( ${#paths[@]} > 0 )); then
+              docs_only=true
+              cli_only=true
+              docs_pattern='^(README.*\.md|docs/.*|AGENTS\.md|CLAUDE\.md|\.agents/.*|\.claude)$'
+              cli_pattern='^(do|zeroipc|zerofs|zerolog|scripts/cli/.*)$'
+              for path in "${paths[@]}"; do
+                if [[ ! "$path" =~ $docs_pattern ]]; then docs_only=false; fi
+                if [[ ! "$path" =~ $cli_pattern ]]; then cli_only=false; fi
+              done
+              if [[ "$docs_only" == true || "$cli_only" == true ]]; then run_cpp=false; fi
+            fi
+          fi
+          {
+            echo "full_suite=$FULL_SUITE"
+            echo "run_cpp=$run_cpp"
+            echo "cli_only=$cli_only"
+          } >> "$GITHUB_OUTPUT"
+
+  cli-only:
+    name: CLI unit tests
+    needs: classify
+    if: needs.classify.outputs.cli_only == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install uv
+        if: runner.environment != 'self-hosted'
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: scripts/cli/uv.lock
+      - name: Run CLI checks
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          uv run --project scripts/cli --group dev --frozen ruff check --no-cache --exclude scripts/cli/commands scripts/cli
+          uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
+          python3 -B tests/support/gate_audit_test.py
+          python3 -B tests/support/tidy_audit_test.py
+
   cli-and-lint:
+    needs: classify
+    if: needs.classify.outputs.full_suite == 'true'
     name: CLI, format, and tidy
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 90
@@ -86,18 +166,23 @@ jobs:
           ./do tidy --preset clang-glibc-debug --all -j "${CMAKE_BUILD_PARALLEL_LEVEL}"
 
   release-and-verify:
+    needs: classify
+    if: needs.classify.outputs.run_cpp == 'true'
     name: debug ${{ matrix.toolchain }}
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [clang-glibc, gcc-glibc, clang-musl, gcc-musl]
+        toolchain: ${{ fromJSON(needs.classify.outputs.full_suite == 'true' && '["clang-glibc","gcc-glibc","clang-musl","gcc-musl"]' || '["clang-glibc","gcc-musl"]') }}
+    env:
+      FULL_SUITE: ${{ needs.classify.outputs.full_suite }}
     steps:
       - name: Checkout sources
         uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: ${{ env.FULL_SUITE == 'false' && matrix.toolchain == 'clang-glibc' && '0' || '1' }}
       - name: Install system dependencies
         if: runner.environment != 'self-hosted'
         run: |
@@ -109,7 +194,7 @@ jobs:
         with:
           cmakeVersion: latest
       - name: Install uv
-        if: runner.environment != 'self-hosted'
+        if: runner.environment != 'self-hosted' && (env.FULL_SUITE == 'true' || matrix.toolchain == 'clang-glibc')
         uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
@@ -131,10 +216,41 @@ jobs:
         run: |
           cmake -DZEROLOG_TOOLCHAIN_NAME="${{ matrix.toolchain }}" -DZEROLOG_BUILD_TESTS=ON -P cmake/ZerologToolchain.cmake
           mkdir -p "build/${{ matrix.toolchain }}-debug/tmp"
-          cmake --preset "${{ matrix.toolchain }}-debug" -DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}"
+          options=(-DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}")
+          if [[ "$FULL_SUITE" == false ]]; then
+            options+=(-DZEROLOG_BUILD_EXAMPLES=OFF)
+          fi
+          cmake --preset "${{ matrix.toolchain }}-debug" "${options[@]}"
           triplet=$(sed -n 's/^VCPKG_TARGET_TRIPLET:.*=//p' "build/${{ matrix.toolchain }}-debug/CMakeCache.txt")
           echo "CMAKE_PREFIX_PATH=${{ github.workspace }}/build/${{ matrix.toolchain }}-debug/vcpkg_installed/${triplet}" >> "${GITHUB_ENV}"
+      - name: Compile Debug preset
+        if: env.FULL_SUITE == 'false'
+        run: cmake --build --preset "${{ matrix.toolchain }}-debug" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}"
+      - name: Run core tests
+        if: env.FULL_SUITE == 'false' && matrix.toolchain == 'clang-glibc'
+        run: |
+          if [[ -r /proc/sys/kernel/io_uring_disabled && "$(cat /proc/sys/kernel/io_uring_disabled)" != "0" ]]; then
+            sudo sysctl -w kernel.io_uring_disabled=0
+          fi
+          ulimit -l unlimited 2>/dev/null || true
+          ctest --preset clang-glibc-debug --output-on-failure --no-tests=error \
+            -j "${CMAKE_BUILD_PARALLEL_LEVEL}" -LE negative \
+            -E '^zerolog_(.*_codegen|gate_engine_test|tidy_adapter_test|tier2_audit_test|pipeline_e2e_test|example_.*)$'
+      - name: Run CLI and incremental formatting checks
+        if: env.FULL_SUITE == 'false' && matrix.toolchain == 'clang-glibc'
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
+          python3 -B tests/support/gate_audit_test.py
+          python3 -B tests/support/tidy_audit_test.py
+          if [[ "$GITHUB_EVENT_NAME" == push && -n "$PUSH_BASE" ]] && git merge-base --is-ancestor "$PUSH_BASE" HEAD 2>/dev/null; then
+            git update-ref refs/remotes/origin/main "$PUSH_BASE"
+          fi
+          ./do format --check --incremental
       - name: Debug tests and verify
+        if: env.FULL_SUITE == 'true'
         run: |
           if [[ -r /proc/sys/kernel/io_uring_disabled && "$(cat /proc/sys/kernel/io_uring_disabled)" != "0" ]]; then
             sudo sysctl -w kernel.io_uring_disabled=0
@@ -143,6 +259,7 @@ jobs:
           ./do test --preset "${{ matrix.toolchain }}-debug" --all -j "${CMAKE_BUILD_PARALLEL_LEVEL}"
           ./do verify tier1 --preset "${{ matrix.toolchain }}-debug" --all -j "${CMAKE_BUILD_PARALLEL_LEVEL}"
       - name: Verify installed CMake package consumer
+        if: env.FULL_SUITE == 'true'
         run: |
           set -euo pipefail
           preset="${{ matrix.toolchain }}-debug"
@@ -192,6 +309,8 @@ jobs:
           "${consumer}/build/consumer"
 
   sanitizers:
+    needs: classify
+    if: needs.classify.outputs.full_suite == 'true'
     name: ${{ matrix.preset }}
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 120
