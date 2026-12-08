@@ -24,6 +24,7 @@ from .utils import (
     _JOBS,
     _TARGETS,
     _VERBOSE,
+    _capture,
     _check_host_tests,
     _fixture_closure,
     _runtime_command,
@@ -58,25 +59,48 @@ def _select_tests(directory, targets, pattern, label):
     return selected
 
 
+def _ninja_inputs(directory, target="all"):
+    if not (Path(directory) / "build.ninja").is_file():
+        return set()
+    return set(
+        _capture(["ninja", "-C", directory, "-t", "inputs", target]).splitlines()
+    )
+
+
 def _test_build_targets(tests, directory):
-    available = dict(list_ninja_targets(directory))
-    executables = ninja_executable_map(directory)
-    by_path = {p: target for target, p in executables.items()}
+    root = Path(directory).resolve()
+    available = dict(list_ninja_targets(root))
+    by_path = {path: target for target, path in ninja_executable_map(root).items()}
     targets = []
+    all_inputs = None
     for test in tests:
         name = test["name"]
         command = test.get("command", [])
-        target = (
-            name
-            if name in available
-            else by_path.get((directory / command[0]).resolve())
-            if command
-            else None
-        )
-        if target:
-            targets.append(target)
-        elif not command or Path(command[0]).name == "NOT_AVAILABLE":
-            raise ValueError(f"No build target or command for CTest test {name!r}")
+        if not command or Path(command[0]).name == "NOT_AVAILABLE":
+            if name not in available:
+                raise ValueError(f"No build target or command for CTest test {name!r}")
+            targets.append(name)
+            continue
+
+        executable = (root / command[0]).resolve()
+        if executable.is_relative_to(root):
+            target = (
+                by_path.get(executable)
+                or (name if name in available else None)
+                or (executable.name if executable.name in available else None)
+            )
+            if target:
+                targets.append(target)
+        elif name in available:
+            # Subdirectory audit aliases may be absent from the default graph
+            # inputs even when their generated inputs are present.
+            if all_inputs is None:
+                all_inputs = _ninja_inputs(root, "all")
+            target_inputs = _ninja_inputs(root, name)
+            if name in all_inputs or (
+                target_inputs - {"."} and target_inputs <= all_inputs
+            ):
+                targets.append(name)
     return list(dict.fromkeys(targets))
 
 

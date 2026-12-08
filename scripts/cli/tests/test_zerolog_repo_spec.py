@@ -27,6 +27,9 @@ def test_repo_policy(monkeypatch, tmp_path):
     assert REPO_SPEC.verify_hook is zerolog_verify_hook
     tidy = tmp_path / "clang-tidy"
     tidy.touch(mode=0o755)
+    monkeypatch.delenv("TOOLCHAIN_ROOT", raising=False)
+    monkeypatch.delenv("UARCH_TOOLCHAIN_ROOT", raising=False)
+    monkeypatch.delenv("CLANG_TIDY_BIN", raising=False)
     monkeypatch.setenv("ZEROLOG_CLANG_TIDY_BIN", str(tidy))
     monkeypatch.setenv("ZEROLOG_TOOLCHAIN_ROOT", str(tmp_path))
     assert Path(find_clang_tool("clang-tidy", REPO_SPEC)) == tidy

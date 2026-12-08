@@ -83,7 +83,7 @@ jobs:
         run: |
           clang-tidy-23 --version
           clang-tidy-23 --verify-config
-          ./do tidy --preset clang-glibc-debug --all
+          ./do tidy --preset clang-glibc-debug --all -j "${CMAKE_BUILD_PARALLEL_LEVEL}"
 
   release-and-verify:
     name: debug ${{ matrix.toolchain }}
@@ -140,8 +140,8 @@ jobs:
             sudo sysctl -w kernel.io_uring_disabled=0
           fi
           ulimit -l unlimited 2>/dev/null || true
-          ./do test --preset "${{ matrix.toolchain }}-debug" --all
-          ./do verify tier1 --preset "${{ matrix.toolchain }}-debug" --all
+          ./do test --preset "${{ matrix.toolchain }}-debug" --all -j "${CMAKE_BUILD_PARALLEL_LEVEL}"
+          ./do verify tier1 --preset "${{ matrix.toolchain }}-debug" --all -j "${CMAKE_BUILD_PARALLEL_LEVEL}"
       - name: Verify installed CMake package consumer
         run: |
           set -euo pipefail
@@ -250,7 +250,7 @@ jobs:
             sudo sysctl -w kernel.io_uring_disabled=0
           fi
           ulimit -l unlimited 2>/dev/null || true
-          ./do test --preset "${{ matrix.preset }}" --all
+          ./do test --preset "${{ matrix.preset }}" --all -j "${CMAKE_BUILD_PARALLEL_LEVEL}"
       - name: Verify installed CMake package consumer
         run: |
           set -euo pipefail
