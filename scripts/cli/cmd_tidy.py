@@ -98,11 +98,11 @@ _GENERIC_DIRECTORIES = frozenset(
 class _TidyDiagnostic(NamedTuple):
     file: str
     line: int
-    column: int
     message: str
     header: str
     evidence: str
     notes: frozenset[str]
+    note_sites: frozenset[tuple[str, int]]
     direct: bool
 
 
@@ -190,7 +190,7 @@ def _tidy_failure(status, output, *, capable):
     by_file = {}
     direct_lines = {}
     for header, *detail in _diagnostic_blocks(output):
-        file, number, column, severity, message = _DIAGNOSTIC.match(header).groups()
+        file, number, _, severity, message = _DIAGNOSTIC.match(header).groups()
         check = _RULE.search(message)
         if (
             not file
@@ -206,9 +206,12 @@ def _tidy_failure(status, output, *, capable):
         line = int(number)
         if direct:
             direct_lines.setdefault(file, []).append(line)
-        notes = frozenset(note[1] for entry in detail if (note := _NOTE.match(entry)))
+        note_sites = frozenset(
+            (note[1], int(note[2])) for entry in detail if (note := _NOTE.match(entry))
+        )
+        notes = frozenset(path for path, _ in note_sites)
         block = _TidyDiagnostic(
-            file, line, int(column), message, header, evidence, notes, direct
+            file, line, message, header, evidence, notes, note_sites, direct
         )
         by_file.setdefault(file, []).append(block)
         blocks.append(block)
@@ -248,21 +251,38 @@ def _tidy_failure(status, output, *, capable):
         symbols.update(exports)
         poisoned = _symbol_pattern(symbols)
 
-    # Clang can report a failing consteval call and the resulting constexpr
-    # initializer error separately at the exact same source location.
-    constant_expression_sites = set()
+    # The declaration and its consteval initializer can be reported at different
+    # columns or in either order. Later checks cite the declaration in a note.
+    constant_blocks = [
+        block for block in blocks if "constant expression" in block.message
+    ]
+    constant_expression_lines = {
+        (block.file, block.line)
+        for block in constant_blocks
+        if (
+            block.file in reflection_files
+            or block.notes & reflection_files
+            or (poisoned is not None and poisoned.search(block.evidence))
+        )
+    }
+    while propagated := {
+        (block.file, block.line)
+        for block in constant_blocks
+        if (block.file, block.line) not in constant_expression_lines
+        and block.note_sites & constant_expression_lines
+    }:
+        constant_expression_lines.update(propagated)
+
     unsuppressed = []
     for block in blocks:
         named = poisoned is not None and poisoned.search(block.evidence)
         constant_expression = "constant expression" in block.message
-        site = block.file, block.line, block.column
-        if named and constant_expression:
-            constant_expression_sites.add(site)
+        line_site = block.file, block.line
         if (
             block.file not in reflection_files
             and not block.notes & reflection_files
             and not named
-            and not (constant_expression and site in constant_expression_sites)
+            and not (constant_expression and line_site in constant_expression_lines)
         ) or (
             "undeclared identifier" in block.message
             and not block.direct
