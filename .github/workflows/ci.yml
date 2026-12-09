@@ -23,7 +23,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  CLT_VCPKG_OVERLAY_REF: "88af27a10f434f1092aefa0e19afc4816611962c"
+  TRUNKSZI_VCPKG_OVERLAY_REF: "4d97d4fb9d7982095ede2aada30e591dbdb5c546"
 
 jobs:
   classify:
@@ -135,12 +135,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
-          key: zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-clang-glibc
+          key: zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-clang-glibc-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-
       - name: Set up vcpkg and overlay ports
-        env:
-          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
           n="$(nproc)"
           jobs=$(( n > 32 ? 32 : n ))
@@ -208,12 +206,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
-          key: zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-${{ matrix.toolchain }}
+          key: zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-${{ matrix.toolchain }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-
       - name: Set up vcpkg and overlay ports
-        env:
-          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
           n="$(nproc)"
           jobs=$(( n > 32 ? 32 : n ))
@@ -356,12 +352,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/toolchain
-          key: zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-${{ matrix.toolchain }}
+          key: zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-${{ matrix.toolchain }}-${{ hashFiles('.github/workflows/ci.yml') }}
           restore-keys: |
             zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-
       - name: Set up vcpkg and overlay ports
-        env:
-          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
           n="$(nproc)"
           jobs=$(( n > 32 ? 32 : n ))

@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 4.0)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ZerologToolchain.cmake")
 zerolog_ensure_toolchain()
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ZerologEnsureVcpkgOverlay.cmake")
 
 project(zerolog VERSION 0.1.0 DESCRIPTION "C++26 bounded low-latency logging" LANGUAGES CXX)
 
