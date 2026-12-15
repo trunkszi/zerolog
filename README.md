@@ -221,6 +221,10 @@ On the hot path, `Codec<Request>` copies the fixed-size member bytes directly in
 
 `Builder` configures the logger and spawns `UringConsumerThread` on a dedicated 512 KiB stack (keeping caller stack usage safe even on 128 KiB musl threads). When `io_uring_setup` is restricted by container seccomp or kernel policy, the worker automatically falls back to `FutexFallbackSink` and reports `WorkerBackend::kFutexFallback`:
 
+By default the worker inherits the caller's CPU mask. To pin only the worker, choose a logical CPU allowed by the deployment and pass `.CpuCore(2U)` or set `WorkerConfig::cpu_core` directly. Replace CPU 2 in the example with an allowed CPU or omit the call to keep inheritance.
+
+The worker applies the mask before opening the output for either backend. An index at or above `CPU_SETSIZE` or a kernel rejection makes `Start()` return `ErrorCode::kInvalidArgument` and leaves the consumer lease available for retry. The caller's mask stays unchanged. `BuildConsumer()` rejects `CpuCore` with the same error because it creates no worker.
+
 ```cpp
 #include <chrono>
 #include <zerolog/zerolog.hpp>
@@ -228,6 +232,7 @@ On the hot path, `Codec<Request>` copies the fixed-size member bytes directly in
 int main() {
   auto guard = zerolog::Builder()
                    .Level(zerolog::kInfo)
+                   .CpuCore(2U)
                    .LogFile("/var/log/app.log")
                    .Rotation({.max_bytes = 100U * 1024U * 1024U, .max_files = 5U})
                    .FlushOn(zerolog::kError)

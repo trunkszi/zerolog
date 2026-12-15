@@ -2,6 +2,7 @@
 #pragma once
 
 #include <pthread.h>
+#include <sched.h>
 
 #include <array>
 #include <atomic>
@@ -44,6 +45,7 @@ struct WorkerConfig {
   std::uint32_t ring_entries{64U};                   ///< `io_uring` SQ depth (power of two).
   std::optional<uring::UringErrorCode> fault_uring;  ///< Optional deterministic test fault injection.
   std::int32_t output_fd{-1};                        ///< Stream descriptor (`STDERR_FILENO`, pipe) when `base_path` is empty.
+  std::optional<std::uint32_t> cpu_core{std::nullopt};  ///< Logical CPU for the worker, or inherit the caller's mask.
 };
 
 /**
@@ -77,7 +79,8 @@ class UringConsumerThread final {
    */
   [[nodiscard]] Result<void> Start(WorkerConfig config) noexcept {
     const bool has_path = !config.base_path.empty();
-    if (uarch::unlikely((!has_path && config.output_fd < 0) ||
+    if (uarch::unlikely((config.cpu_core && *config.cpu_core >= static_cast<std::uint32_t>(CPU_SETSIZE)) ||
+                        (!has_path && config.output_fd < 0) ||
                         (has_path && (config.base_path.size() + 4U >= RotationType::kPathCap ||
                                       config.base_path.find('\0') != std::string_view::npos ||
                                       config.rotation.max_files == 0U || config.rotation.max_files > 15U)) ||
@@ -164,6 +167,7 @@ class UringConsumerThread final {
         .sink = sink_config,
         .ring_entries = 64U,
         .fault_uring = std::nullopt,
+        .cpu_core = std::nullopt,
     });
   }
 
@@ -219,6 +223,17 @@ class UringConsumerThread final {
 
   void ThreadMain() noexcept {
     RecordObservedStackSize();
+
+    // Pin only this thread before opening the output or constructing either backend.
+    if (config_.cpu_core) {
+      cpu_set_t mask{};
+      CPU_SET(*config_.cpu_core, &mask);
+      if (::sched_setaffinity(0, sizeof(mask), &mask) != 0) {
+        startup_error_ = ErrorCode::kInvalidArgument;
+        startup_state_.store(2U, std::memory_order_release);
+        return;
+      }
+    }
 
     auto core_res = consumer_->Core();
     if (!core_res) {
@@ -504,6 +519,12 @@ class Builder final {
     return *this;
   }
 
+  /** @brief Pin the Mode B worker to a logical CPU. BuildConsumer rejects this option. */
+  constexpr Builder& CpuCore(std::uint32_t core) noexcept {
+    cpu_core_ = core;
+    return *this;
+  }
+
   constexpr Builder& Prewarm(bool enable = true) noexcept {
     prewarm_ = enable;
     return *this;
@@ -536,6 +557,7 @@ class Builder final {
         .ring_entries = ring_entries_,
         .fault_uring = std::nullopt,
         .output_fd = base_path_.empty() ? output_fd_ : -1,
+        .cpu_core = cpu_core_,
     });
     if (!started) {
       return std::unexpected(started.error());
@@ -546,7 +568,7 @@ class Builder final {
 
   /** @brief Apply configuration without spawning a worker thread and acquire an exclusive `LogConsumer` handle. */
   [[nodiscard]] Result<core::LogConsumer> BuildConsumer() const noexcept {
-    if (!base_path_.empty()) {
+    if (!base_path_.empty() || cpu_core_.has_value()) {
       return std::unexpected(ErrorCode::kInvalidArgument);
     }
     if (prewarm_) {
@@ -578,6 +600,7 @@ class Builder final {
   core::QueueFullCallback queue_full_callback_{nullptr};
   SinkConfig sink_{};
   std::uint32_t ring_entries_{64U};
+  std::optional<std::uint32_t> cpu_core_{std::nullopt};
   bool prewarm_{true};
 };
 
