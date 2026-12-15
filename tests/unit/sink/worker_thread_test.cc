@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include <array>
@@ -106,6 +107,132 @@ struct ResetGuard {
     }
   }
 };
+
+struct ObservedRotation : Rotation {
+  // Start publishes the worker's observation through its startup handshake.
+  static inline cpu_set_t observed{};
+  static inline cpu_set_t caller_at_open{};
+
+  Result<void> Open(std::string_view path, RotationPolicy policy) noexcept {
+    if (::sched_getaffinity(0, sizeof(observed), &observed) != 0) return std::unexpected(ErrorCode::kInvalidArgument);
+    if (::sched_getaffinity(::getpid(), sizeof(caller_at_open), &caller_at_open) != 0)
+      return std::unexpected(ErrorCode::kInvalidArgument);
+    return Rotation::Open(path, policy);
+  }
+};
+
+bool CallerMaskMatches(const cpu_set_t& before) {
+  cpu_set_t after{};
+  return ::sched_getaffinity(0, sizeof(after), &after) == 0 && CPU_EQUAL(&before, &after);
+}
+
+bool TestWorkerCpuCore() {
+  ResetGuard guard;
+  TempDir tmp;
+  CHECK(!tmp.dir.empty());
+  const auto path = (tmp.dir / "worker.log").string();
+  cpu_set_t caller{};
+  CHECK(::sched_getaffinity(0, sizeof(caller), &caller) == 0);
+  std::uint32_t target = 0U;
+  while (target < CPU_SETSIZE && !CPU_ISSET(target, &caller)) ++target;
+  CHECK(target < CPU_SETSIZE);
+  cpu_set_t expected{};
+  CPU_SET(target, &expected);
+
+  UringConsumerThread<ObservedRotation> worker;
+  WorkerConfig config{.base_path = path, .fault_uring = std::nullopt, .cpu_core = target};
+  CHECK(worker.Start(config).has_value());
+  CHECK(CPU_EQUAL(&ObservedRotation::observed, &expected));
+  CHECK(CPU_EQUAL(&ObservedRotation::caller_at_open, &caller));
+  CHECK(CallerMaskMatches(caller));
+  zerolog::Info("pinned worker {}", target);
+  CHECK(worker.Stop().has_value());
+  CHECK(ReadWholeFile(path).contains("pinned worker"));
+
+  config.fault_uring = uring::UringErrorCode::kPermissionDenied;
+  CHECK(worker.Start(config).has_value());
+  CHECK(worker.Backend() == WorkerBackend::kFutexFallback);
+  CHECK(CPU_EQUAL(&ObservedRotation::observed, &expected));
+  CHECK(CPU_EQUAL(&ObservedRotation::caller_at_open, &caller));
+  CHECK(CallerMaskMatches(caller));
+  zerolog::Info("pinned fallback {}", target);
+  CHECK(worker.Stop().has_value());
+  CHECK(ReadWholeFile(path).contains("pinned fallback"));
+
+  CHECK(worker.Start(path).has_value());
+  CHECK(CPU_EQUAL(&ObservedRotation::observed, &caller));
+  CHECK(worker.Stop().has_value());
+
+  auto logger = Builder().LogFile(path).CpuCore(target).Start();
+  CHECK(logger.has_value());
+  CHECK(CallerMaskMatches(caller));
+  zerolog::Info("pinned builder {}", target);
+  CHECK(logger->Shutdown().has_value());
+  CHECK(ReadWholeFile(path).contains("pinned builder"));
+  CHECK(CallerMaskMatches(caller));
+  return true;
+}
+
+bool TestInvalidCpuCore() {
+  ResetGuard guard;
+  TempDir tmp;
+  CHECK(!tmp.dir.empty());
+  const auto path = (tmp.dir / "invalid.log").string();
+  UringConsumerThread<> worker;
+  WorkerConfig config{.base_path = path, .fault_uring = std::nullopt, .cpu_core = CPU_SETSIZE};
+  {
+    auto lease = core::TryAcquireExternalLease();
+    CHECK(lease.has_value());
+    const auto started = worker.Start(config);
+    CHECK(!started && started.error() == ErrorCode::kInvalidArgument);
+    const auto consumer = Builder().CpuCore(0U).BuildConsumer();
+    CHECK(!consumer && consumer.error() == ErrorCode::kInvalidArgument);
+    CHECK(core::GetLevel() == abi::Level::kTrace);
+    const auto invalid = Builder().CpuCore(CPU_SETSIZE).Start();
+    CHECK(!invalid && invalid.error() == ErrorCode::kInvalidArgument);
+  }
+  CHECK(!worker.Running());
+  CHECK(worker.WorkerStackSize() == 0U);
+  CHECK(!std::filesystem::exists(path));
+  CHECK(core::TryAcquireExternalLease().has_value());
+  return true;
+}
+
+bool TestRejectedCpuCoreReleasesLease() {
+  ResetGuard guard;
+  TempDir tmp;
+  CHECK(!tmp.dir.empty());
+  cpu_set_t caller{};
+  CHECK(::sched_getaffinity(0, sizeof(caller), &caller) == 0);
+  std::uint32_t limit = CPU_SETSIZE;
+  while (limit != 0U && CPU_ISSET(limit - 1U, &caller)) --limit;
+  if (limit == 0U) return true;
+  const auto target = limit - 1U;
+
+  // A restricted caller mask can still be widened. Check kernel rejection on a disposable thread.
+  bool rejected = false;
+  std::thread probe([&] {
+    cpu_set_t mask{};
+    CPU_SET(target, &mask);
+    rejected = ::sched_setaffinity(0, sizeof(mask), &mask) != 0;
+  });
+  probe.join();
+  if (!rejected) return true;
+
+  const auto path = (tmp.dir / "retry.log").string();
+  UringConsumerThread<> worker;
+  const auto started = worker.Start(WorkerConfig{.base_path = path, .fault_uring = std::nullopt, .cpu_core = target});
+  CHECK(!started && started.error() == ErrorCode::kInvalidArgument);
+  CHECK(!worker.Running());
+  CHECK(worker.WorkerStackSize() != 0U);
+  const auto logger = Builder().LogFile(path).CpuCore(target).Start();
+  CHECK(!logger && logger.error() == ErrorCode::kInvalidArgument);
+  CHECK(!std::filesystem::exists(path));
+  CHECK(CallerMaskMatches(caller));
+  CHECK(worker.Start(path).has_value());
+  CHECK(worker.Stop().has_value());
+  return true;
+}
 
 struct SmallCallerStackCtx {
   std::filesystem::path log_path{};
@@ -318,6 +445,9 @@ bool TestBuilderAndLoggerGuardWithFileAndPipeFd() {
 }  // namespace
 
 int main() {
+  if (!TestWorkerCpuCore()) return EXIT_FAILURE;
+  if (!TestInvalidCpuCore()) return EXIT_FAILURE;
+  if (!TestRejectedCpuCoreReleasesLease()) return EXIT_FAILURE;
   if (!TestWorker512KiBStackAndSmallCallerStack()) return EXIT_FAILURE;
   if (!TestFallbackOnAllFiveProactorUnavailableErrors()) return EXIT_FAILURE;
   if (!TestNonFallbackErrorAndLeaseContention()) return EXIT_FAILURE;

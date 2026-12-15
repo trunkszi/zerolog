@@ -221,6 +221,10 @@ zerolog::Info("new request: {}", Request{.id = 1001, .latency_us = 49.99, .bytes
 
 `Builder` 负责配置日志级别、文件轮转与队列策略，并在独立的 512 KiB 栈线程上启动 `UringConsumerThread`（即使调用方位于 128 KiB 栈的 musl 线程上也完全安全）。当容器或内核禁用 `io_uring_setup` 时，工作线程自动切换至 `FutexFallbackSink` 并通过 `Backend()` 报告 `WorkerBackend::kFutexFallback`：
 
+工作线程默认继承调用线程的 CPU 掩码。要只绑定工作线程，请选择部署环境允许的逻辑 CPU，调用 `.CpuCore(2U)` 或直接设置 `WorkerConfig::cpu_core`。示例中的 CPU 2 应替换为允许使用的 CPU，省略该调用即可保留继承行为。
+
+无论使用哪种后端，工作线程都会在打开输出前设置掩码。若编号大于等于 `CPU_SETSIZE` 或内核拒绝绑定，`Start()` 返回 `ErrorCode::kInvalidArgument`，重试时可重新获取消费租约。调用线程的掩码保持不变。`BuildConsumer()` 不创建工作线程，因此配置 `CpuCore` 时返回相同错误。
+
 ```cpp
 #include <chrono>
 #include <zerolog/zerolog.hpp>
@@ -228,6 +232,7 @@ zerolog::Info("new request: {}", Request{.id = 1001, .latency_us = 49.99, .bytes
 int main() {
   auto guard = zerolog::Builder()
                    .Level(zerolog::kInfo)
+                   .CpuCore(2U)
                    .LogFile("/var/log/app.log")
                    .Rotation({.max_bytes = 100U * 1024U * 1024U, .max_files = 5U})
                    .FlushOn(zerolog::kError)
