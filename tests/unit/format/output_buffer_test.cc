@@ -2,6 +2,7 @@
 #include <array>
 #include <cstring>
 #include <string_view>
+#include <utility>
 #include <zerolog/format/output_buffer.hpp>
 
 #include "support/check.hpp"
@@ -71,4 +72,29 @@ int main() {
   CHECK(output->Rollback(0) == ErrorCode::kSuccess);
   prefix.info = nullptr;
   CHECK(append_record() == ErrorCode::kInvalidArgument && output->TotalUnflushedBytes() == 0);
+  prefix.info = &info;
+  CHECK(output->IncludeThreadSlot());
+  output->SetIncludeThreadSlot(false);
+  auto moved = std::move(*output);
+  CHECK(!moved.IncludeThreadSlot());
+  info.decode = &Repeat;
+  info.file = "foo.cc";
+  info.file_len = 6;
+  info.line = 17;
+  prefix.span_id = 0;
+  const abi::DecodeCursor cursor{reinterpret_cast<const std::byte*>(&count), 4, 0};
+  CHECK(moved.FormatRecord(prefix, cursor, 0, 1, 2) == ErrorCode::kSuccess);
+  prefix.span_id = 42;
+  CHECK(moved.FormatRecord(prefix, cursor, 1, 1, 2, "worker") == ErrorCode::kSuccess);
+  prefix.span_id = 0;
+  info.file_len = 0;
+  CHECK(moved.FormatRecord(prefix, cursor, 2, 1, 2) == ErrorCode::kSuccess);
+  moved.SetIncludeThreadSlot(true);
+  CHECK(moved.IncludeThreadSlot());
+  CHECK(moved.FormatRecord(prefix, cursor, 3, 1, 2) == ErrorCode::kSuccess);
+  CHECK(std::string_view(moved.Pending().data(), moved.Pending().size()) ==
+        "1970-01-01 00:00:00.000000000 [INFO] foo.cc:17: xxx\n"
+        "1970-01-01 00:00:00.000000001 [INFO] [worker] [span:42] foo.cc:17: xxx\n"
+        "1970-01-01 00:00:00.000000002 [INFO] : xxx\n"
+        "1970-01-01 00:00:00.000000003 [INFO] [1:2] : xxx\n");
 }

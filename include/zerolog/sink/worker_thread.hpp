@@ -46,6 +46,7 @@ struct WorkerConfig {
   std::optional<uring::UringErrorCode> fault_uring;  ///< Optional deterministic test fault injection.
   std::int32_t output_fd{-1};                        ///< Stream descriptor (`STDERR_FILENO`, pipe) when `base_path` is empty.
   std::optional<std::uint32_t> cpu_core{std::nullopt};  ///< Logical CPU for the worker, or inherit the caller's mask.
+  bool include_thread_slot{true};                       ///< Include [tid:slot] in formatted headers.
 };
 
 /**
@@ -106,6 +107,11 @@ class UringConsumerThread final {
     if (!consumer) {
       running_.store(false, std::memory_order_release);
       return std::unexpected(consumer.error());
+    }
+
+    if (const auto status = consumer->SetIncludeThreadSlot(config.include_thread_slot); status != ErrorCode::kSuccess) {
+      running_.store(false, std::memory_order_release);
+      return std::unexpected(status);
     }
 
     if (!config.base_path.empty()) {
@@ -525,6 +531,12 @@ class Builder final {
     return *this;
   }
 
+  /** @brief Include the numeric [tid:slot] field independently of thread names and spans. */
+  constexpr Builder& IncludeThreadSlot(bool enable = true) noexcept {
+    include_thread_slot_ = enable;
+    return *this;
+  }
+
   constexpr Builder& Prewarm(bool enable = true) noexcept {
     prewarm_ = enable;
     return *this;
@@ -558,6 +570,7 @@ class Builder final {
         .fault_uring = std::nullopt,
         .output_fd = base_path_.empty() ? output_fd_ : -1,
         .cpu_core = cpu_core_,
+        .include_thread_slot = include_thread_slot_,
     });
     if (!started) {
       return std::unexpected(started.error());
@@ -586,6 +599,9 @@ class Builder final {
     if (const auto status = consumer->SetOutputFd(output_fd_); status != ErrorCode::kSuccess) {
       return std::unexpected(status);
     }
+    if (const auto status = consumer->SetIncludeThreadSlot(include_thread_slot_); status != ErrorCode::kSuccess) {
+      return std::unexpected(status);
+    }
     return consumer;
   }
 
@@ -602,6 +618,7 @@ class Builder final {
   std::uint32_t ring_entries_{64U};
   std::optional<std::uint32_t> cpu_core_{std::nullopt};
   bool prewarm_{true};
+  bool include_thread_slot_{true};
 };
 
 }  // namespace zerolog::sink

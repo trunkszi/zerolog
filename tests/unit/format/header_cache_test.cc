@@ -38,5 +38,14 @@ int main() {
   buf.Reset();
   if (cache.Append(buf.out, 1 * ns_per_sec + 43, zerolog::abi::Level::kOff, 8, 9) != zerolog::ErrorCode::kSuccess) return 1;
   if (const int code = Expect(buf.Text(), "1970-01-01 00:00:01.000000043 [OFF] [8:9]", 7)) return code;
+  buf.Reset();
+  if (cache.Append(buf.out, 0, zerolog::abi::Level::kInfo, 3, 4, false) != zerolog::ErrorCode::kSuccess) return 8;
+  if (const int code = Expect(buf.Text(), "1970-01-01 00:00:00.000000000 [INFO]", 9)) return code;
+  buf.Reset();
+  if (cache.Append(buf.out, 1, zerolog::abi::Level::kWarn, 5, 6, false) != zerolog::ErrorCode::kSuccess) return 10;
+  if (const int code = Expect(buf.Text(), "1970-01-01 00:00:00.000000001 [WARN]", 11)) return code;
+  buf.Reset();
+  if (cache.Append(buf.out, 2, zerolog::abi::Level::kInfo, 7, 8, true) != zerolog::ErrorCode::kSuccess) return 12;
+  if (const int code = Expect(buf.Text(), "1970-01-01 00:00:00.000000002 [INFO] [7:8]", 13)) return code;
   return 0;
 }

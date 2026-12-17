@@ -23,6 +23,11 @@ void FormatErrorFormatTooLong() noexcept;
 
 namespace detail {
 
+[[nodiscard]] consteval std::string_view FileBasename(std::string_view path) noexcept {
+  const auto separator = path.find_last_of("/\\");
+  return separator == std::string_view::npos ? path : path.substr(separator + 1);
+}
+
 template <class T>
 consteval bool SpecAllowed(abi::FormatPresentation presentation) noexcept {
   if (presentation == abi::FormatPresentation::kDefault) return true;
@@ -147,7 +152,7 @@ struct FormatString {
     record.level = L;
     record.format = uarch::reflect::freeze_string(text).data();
     record.format_len = static_cast<std::uint32_t>(text.size());
-    const auto file = std::string_view{location.file_name()};
+    const auto file = detail::FileBasename(location.file_name());
     const auto function = std::string_view{location.function_name()};
     record.file = uarch::reflect::freeze_string(file).data();
     record.file_len = static_cast<std::uint32_t>(file.size());

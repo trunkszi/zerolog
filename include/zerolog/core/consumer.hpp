@@ -44,6 +44,12 @@ class LogConsumer final {
     if (core_ == nullptr || !lease_.Valid() || ConsumerReentry()) return ErrorCode::kConsumerBusy;
     return core_->SetWriter(writer);
   }
+  /** @brief Configure newly formatted records without changing pending output. */
+  ErrorCode SetIncludeThreadSlot(bool enable) noexcept {
+    if (core_ == nullptr || !lease_.Valid() || ConsumerReentry()) return ErrorCode::kConsumerBusy;
+    core_->Output().SetIncludeThreadSlot(enable);
+    return ErrorCode::kSuccess;
+  }
   ErrorCode SetOutputFd(int fd) noexcept {
     if (core_ == nullptr || !lease_.Valid() || ConsumerReentry()) return ErrorCode::kConsumerBusy;
     return core_->SetOutputFd(fd);

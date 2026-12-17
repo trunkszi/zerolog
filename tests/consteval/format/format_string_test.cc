@@ -1,10 +1,17 @@
 #include <cstdint>
+#include <string_view>
 #include <type_traits>
 #include <zerolog/format/consteval_parser.hpp>
 
 enum class Color : unsigned { kRed = 1, kBlue = 2, kCrimson = 1, kNone = 0 };
 
 constexpr auto kPlain = zerolog::format::FormatString<zerolog::abi::Level::kInfo, int>{"n={}"};
+static_assert(std::string_view{kPlain.info->file, kPlain.info->file_len} == "format_string_test.cc");
+static_assert(zerolog::format::detail::FileBasename("/a/b/foo.cc") == "foo.cc");
+static_assert(zerolog::format::detail::FileBasename(R"(C:\a\foo.cc)") == "foo.cc");
+static_assert(zerolog::format::detail::FileBasename("foo.cc") == "foo.cc");
+static_assert(zerolog::format::detail::FileBasename("").empty());
+static_assert(zerolog::format::detail::FileBasename("/dir/").empty());
 static_assert(kPlain.info->arg_count == 1);
 static_assert(kPlain.info->segment_count == 2);
 static_assert(kPlain.info->level == zerolog::abi::Level::kInfo);

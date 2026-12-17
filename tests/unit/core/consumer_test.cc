@@ -99,11 +99,13 @@ static void Clear(format::OutputBuffer& output) {
 }
 struct Capture {
   std::string text;
+  core::LogConsumer* owner{};
   bool nested{};
 
   Result<std::uint32_t> Write(std::span<const char> bytes) noexcept {
     if (!nested) {
       nested = true;
+      CHECK(owner->SetIncludeThreadSlot(true) == ErrorCode::kConsumerBusy);
       auto nested_res = Poll();
       CHECK(!nested_res && nested_res.error() == ErrorCode::kConsumerBusy);
     }
@@ -127,6 +129,7 @@ int main() {
   CHECK(consumer->SetWriter(uarch::bind<&Count>()) == ErrorCode::kSuccess);
   abi::StaticRecordInfo info{};
   info.decode = &ValueDecode;
+  consumer->Output().SetIncludeThreadSlot(false);
   const auto base = sys::ReadTsc();
   for (std::uint32_t i = 0; i < 64; ++i) {
     std::uint32_t slot{};
@@ -140,6 +143,8 @@ int main() {
   CHECK(GlobalRegistry().ActiveSlotsBitmap().is_empty());
   const auto bytes = consumer->Output().Pending();
   const std::string_view text(bytes.data(), bytes.size());
+  CHECK(text.contains("[INFO] : v63") && !text.contains("[0:0]"));
+  consumer->Output().SetIncludeThreadSlot(true);
   CHECK(text.find("v63\n") < text.find("v62\n") && text.find("v1\n") < text.find("v0\n"));
   Clear(consumer->Output());
   abi::StaticRecordInfo expand{};
@@ -298,12 +303,25 @@ int main() {
   {
     auto owner = AcquireConsumer();
     CHECK(owner);
+    capture.owner = &*owner;
+    CHECK(owner->SetIncludeThreadSlot(false) == ErrorCode::kSuccess);
     CHECK(owner->SetWriter(uarch::bind<&Capture::Write>(capture)) == ErrorCode::kSuccess);
     auto poll = owner->Poll(true);
     CHECK(poll && capture.text.find("survives handoff") != std::string::npos);
     CHECK(std::count(capture.text.begin(), capture.text.end(), '\n') == 1);
     auto moved = std::move(*owner);
     CHECK(!owner->DrainBatch() && owner->DrainBatch().error() == ErrorCode::kConsumerBusy);
+    CHECK(owner->SetIncludeThreadSlot(true) == ErrorCode::kConsumerBusy);
+    CHECK(capture.nested);
+    capture.text.clear();
+    Info("compact");
+    CHECK(moved.Poll(true));
+    CHECK(capture.text.contains("[INFO] consumer_test.cc:"));
+    CHECK(moved.SetIncludeThreadSlot(true) == ErrorCode::kSuccess);
+    capture.text.clear();
+    Info("restored");
+    CHECK(moved.Poll(true));
+    CHECK(capture.text.contains("[INFO] [") && capture.text.contains("] consumer_test.cc:"));
     CHECK(moved.SetOutputFd(2) == ErrorCode::kSuccess);
   }
   CHECK(Poll());
