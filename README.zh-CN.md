@@ -30,9 +30,9 @@ int main() {
                    .Start();
   if (!guard) return 1;
 
-  zerolog::Info("server started on port {}", 8080U);
-  zerolog::Warn("connection pool at {}% capacity", 85U);
-  zerolog::Error("request failed with code {:#x}", 0xDEADU);
+  zerolog::Info("listening on port {}", 8080U);
+  zerolog::Warn("pool at {}% capacity", 85U);
+  zerolog::Error("request failed {:#x}", 0xDEADU);
 
   return 0;
 }
@@ -41,9 +41,9 @@ int main() {
 输出示例：
 
 ```text
-2026-11-07 12:00:00.123456789 [INF] [tid:0] [span:0] main.cc:13: server started on port 8080
-2026-11-07 12:00:00.123457012 [WRN] [tid:0] [span:0] main.cc:14: connection pool at 85% capacity
-2026-11-07 12:00:00.123457234 [ERR] [tid:0] [span:0] main.cc:15: request failed with code 0xDEAD
+2026-11-07 12:00:00.123456789 [INFO] [0:0] main.cc:12: listening on port 8080
+2026-11-07 12:00:00.123457012 [WARN] [0:0] main.cc:13: pool at 85% capacity
+2026-11-07 12:00:00.123457234 [ERROR] [0:0] main.cc:14: request failed 0xdead
 ```
 
 ## 核心架构与目录导览
@@ -221,6 +221,11 @@ zerolog::Info("new request: {}", Request{.id = 1001, .latency_us = 49.99, .bytes
 
 `Builder` 负责配置日志级别、文件轮转与队列策略，并在独立的 512 KiB 栈线程上启动 `UringConsumerThread`（即使调用方位于 128 KiB 栈的 musl 线程上也完全安全）。当容器或内核禁用 `io_uring_setup` 时，工作线程自动切换至 `FutexFallbackSink` 并通过 `Backend()` 报告 `WorkerBackend::kFutexFallback`：
 
+日志头默认包含 `[tid:slot]`。调用 `.IncludeThreadSlot(false)` 或将
+`WorkerConfig::include_thread_slot` 设为 `false` 即可隐藏该字段。
+线程名和非零 span 仍会显示。源位置只显示文件名和行号，
+编译期会去除 Unix 和 Windows 路径中的目录前缀。
+
 工作线程默认继承调用线程的 CPU 掩码。要只绑定工作线程，请选择部署环境允许的逻辑 CPU，调用 `.CpuCore(2U)` 或直接设置 `WorkerConfig::cpu_core`。示例中的 CPU 2 应替换为允许使用的 CPU，省略该调用即可保留继承行为。
 
 无论使用哪种后端，工作线程都会在打开输出前设置掩码。若编号大于等于 `CPU_SETSIZE` 或内核拒绝绑定，`Start()` 返回 `ErrorCode::kInvalidArgument`，重试时可重新获取消费租约。调用线程的掩码保持不变。`BuildConsumer()` 不创建工作线程，因此配置 `CpuCore` 时返回相同错误。
@@ -232,6 +237,7 @@ zerolog::Info("new request: {}", Request{.id = 1001, .latency_us = 49.99, .bytes
 int main() {
   auto guard = zerolog::Builder()
                    .Level(zerolog::kInfo)
+                   .IncludeThreadSlot(false)
                    .CpuCore(2U)
                    .LogFile("/var/log/app.log")
                    .Rotation({.max_bytes = 100U * 1024U * 1024U, .max_files = 5U})

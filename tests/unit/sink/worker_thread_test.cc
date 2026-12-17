@@ -397,6 +397,54 @@ bool TestIdleWorkerEventDrivenAndImmediateStop() {
   return true;
 }
 
+bool TestThreadSlotConfiguration() {
+  ResetGuard guard;
+  TempDir tmp;
+  CHECK(!tmp.dir.empty());
+  const auto path = (tmp.dir / "worker.log").string();
+  UringConsumerThread<> worker;
+  for (bool enabled : {false, true}) {
+    const auto file = path + (enabled ? ".default" : ".compact");
+    WorkerConfig config{.base_path = file, .fault_uring = std::nullopt};
+    if (!enabled) config.include_thread_slot = false;
+    CHECK(worker.Start(config).has_value());
+    zerolog::Info("configured worker");
+    CHECK(worker.Stop().has_value());
+    const auto line = ReadWholeFile(file);
+    CHECK(line.contains("configured worker"));
+    CHECK(line.contains(enabled ? "[INFO] [0:0] worker_thread_test.cc:" : "[INFO] worker_thread_test.cc:"));
+  }
+  {
+    auto logger = Builder().LogFile(path).IncludeThreadSlot(false).Start();
+    CHECK(logger.has_value());
+    zerolog::Info("configured builder");
+  }
+  const auto line = ReadWholeFile(path);
+  CHECK(line.contains("[INFO] worker_thread_test.cc:") && !line.contains("[0:0]"));
+  {
+    auto defaults = Builder().BuildConsumer();
+    CHECK(defaults.has_value());
+    auto core = defaults->Core();
+    CHECK(core && (*core)->Output().IncludeThreadSlot());
+  }
+  int fds[2]{};
+  CHECK(::pipe(fds) == 0);
+  auto consumer = Builder().OutputFd(fds[1]).IncludeThreadSlot(false).BuildConsumer();
+  CHECK(consumer.has_value());
+  zerolog::Info("configured consumer");
+  CHECK(consumer->Poll(true).has_value());
+  CHECK(consumer->SetIncludeThreadSlot(true) == ErrorCode::kSuccess);
+  CHECK(consumer->SetOutputFd(STDERR_FILENO) == ErrorCode::kSuccess);
+  CHECK(::close(fds[1]) == 0);
+  char bytes[512]{};
+  const auto n = ::read(fds[0], bytes, sizeof(bytes));
+  CHECK(::close(fds[0]) == 0);
+  CHECK(n > 0);
+  const std::string_view text(bytes, static_cast<std::size_t>(n));
+  CHECK(text.contains("[INFO] worker_thread_test.cc:") && !text.contains("[0:0]"));
+  return true;
+}
+
 bool TestBuilderAndLoggerGuardWithFileAndPipeFd() {
   ResetGuard guard;
   TempDir tmp;
@@ -445,6 +493,7 @@ bool TestBuilderAndLoggerGuardWithFileAndPipeFd() {
 }  // namespace
 
 int main() {
+  if (!TestThreadSlotConfiguration()) return EXIT_FAILURE;
   if (!TestWorkerCpuCore()) return EXIT_FAILURE;
   if (!TestInvalidCpuCore()) return EXIT_FAILURE;
   if (!TestRejectedCpuCoreReleasesLease()) return EXIT_FAILURE;

@@ -30,9 +30,9 @@ int main() {
                    .Start();
   if (!guard) return 1;
 
-  zerolog::Info("server started on port {}", 8080U);
-  zerolog::Warn("connection pool at {}% capacity", 85U);
-  zerolog::Error("request failed with code {:#x}", 0xDEADU);
+  zerolog::Info("listening on port {}", 8080U);
+  zerolog::Warn("pool at {}% capacity", 85U);
+  zerolog::Error("request failed {:#x}", 0xDEADU);
 
   return 0;
 }
@@ -41,9 +41,9 @@ int main() {
 Output:
 
 ```text
-2026-11-07 12:00:00.123456789 [INF] [tid:0] [span:0] main.cc:13: server started on port 8080
-2026-11-07 12:00:00.123457012 [WRN] [tid:0] [span:0] main.cc:14: connection pool at 85% capacity
-2026-11-07 12:00:00.123457234 [ERR] [tid:0] [span:0] main.cc:15: request failed with code 0xDEAD
+2026-11-07 12:00:00.123456789 [INFO] [0:0] main.cc:12: listening on port 8080
+2026-11-07 12:00:00.123457012 [WARN] [0:0] main.cc:13: pool at 85% capacity
+2026-11-07 12:00:00.123457234 [ERROR] [0:0] main.cc:14: request failed 0xdead
 ```
 
 ## Architecture & Directory Layout
@@ -221,6 +221,11 @@ On the hot path, `Codec<Request>` copies the fixed-size member bytes directly in
 
 `Builder` configures the logger and spawns `UringConsumerThread` on a dedicated 512 KiB stack (keeping caller stack usage safe even on 128 KiB musl threads). When `io_uring_setup` is restricted by container seccomp or kernel policy, the worker automatically falls back to `FutexFallbackSink` and reports `WorkerBackend::kFutexFallback`:
 
+The header includes `[tid:slot]` by default. Use `.IncludeThreadSlot(false)`
+or set `WorkerConfig::include_thread_slot` to `false` to omit it. Thread names and
+nonzero spans remain visible. Source locations use the file basename and line
+number. The compiler strips both Unix and Windows directory prefixes.
+
 By default the worker inherits the caller's CPU mask. To pin only the worker, choose a logical CPU allowed by the deployment and pass `.CpuCore(2U)` or set `WorkerConfig::cpu_core` directly. Replace CPU 2 in the example with an allowed CPU or omit the call to keep inheritance.
 
 The worker applies the mask before opening the output for either backend. An index at or above `CPU_SETSIZE` or a kernel rejection makes `Start()` return `ErrorCode::kInvalidArgument` and leaves the consumer lease available for retry. The caller's mask stays unchanged. `BuildConsumer()` rejects `CpuCore` with the same error because it creates no worker.
@@ -232,6 +237,7 @@ The worker applies the mask before opening the output for either backend. An ind
 int main() {
   auto guard = zerolog::Builder()
                    .Level(zerolog::kInfo)
+                   .IncludeThreadSlot(false)
                    .CpuCore(2U)
                    .LogFile("/var/log/app.log")
                    .Rotation({.max_bytes = 100U * 1024U * 1024U, .max_files = 5U})

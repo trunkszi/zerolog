@@ -30,6 +30,7 @@ class OutputBuffer final {
         pending_len_(std::exchange(other.pending_len_, 0)),
         frozen_(std::exchange(other.frozen_, {})),
         frozen_bytes_(std::exchange(other.frozen_bytes_, 0)),
+        include_thread_slot_(other.include_thread_slot_),
         cache_(other.cache_) {}
   OutputBuffer& operator=(OutputBuffer&&) = delete ("replace only after all borrowed slabs are complete");
   /** @brief Reserve both arenas before accepting any records. */
@@ -40,6 +41,8 @@ class OutputBuffer final {
     if (!second) return std::unexpected(second.error());
     return OutputBuffer{std::move(*first), std::move(*second)};
   }
+  void SetIncludeThreadSlot(bool enable) noexcept { include_thread_slot_ = enable; }
+  [[nodiscard]] bool IncludeThreadSlot() const noexcept { return include_thread_slot_; }
   /** @brief Append a complete record, or roll back all its bytes and return the original error. */
   [[nodiscard]] ErrorCode FormatRecord(const abi::RecordPrefix& prefix, abi::DecodeCursor cursor, std::int64_t wall_ns,
                                        std::uint32_t tid, std::uint32_t slot, std::string_view thread_name = {}) noexcept {
@@ -52,7 +55,7 @@ class OutputBuffer final {
     const auto start = pending_len_;
     abi::OutputAppender out{PendingData(), &pending_len_, kMaxPendingBytes - frozen_bytes_};
     const auto status = [&]() noexcept {
-      auto err = cache_.Append(out, wall_ns, level, tid, slot);
+      auto err = cache_.Append(out, wall_ns, level, tid, slot, include_thread_slot_);
       if (err != ErrorCode::kSuccess) return err;
       if (!thread_name.empty()) {
         if ((err = out.Append(" [", 2)) != ErrorCode::kSuccess) return err;
@@ -132,6 +135,7 @@ class OutputBuffer final {
   std::size_t pending_len_{};
   FrozenSlab frozen_{};
   std::uint32_t frozen_bytes_{};
+  bool include_thread_slot_{true};
   HeaderCache cache_;
 };
 }  // namespace zerolog::format

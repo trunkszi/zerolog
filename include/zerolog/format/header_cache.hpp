@@ -19,12 +19,11 @@ class HeaderCache {
   HeaderCache() noexcept = default;
 
   /**
-   * @brief Append the cached prefix, 9-digit nanoseconds, `[LEVEL]`, and
-   * `[tid:slot]`. A hit recomputes nothing with integer division; negative
-   * epochs use Euclidean seconds.
+   * @brief Append the cached prefix, 9-digit nanoseconds, `[LEVEL]`, and an optional
+   * `[tid:slot]`. Cache hits avoid integer division. Negative epochs use Euclidean seconds.
    */
   [[nodiscard]] ErrorCode Append(abi::OutputAppender &out, std::int64_t unix_ns, abi::Level level, std::uint32_t tid,
-                                 std::uint32_t slot) noexcept {
+                                 std::uint32_t slot, bool include_thread_slot = true) noexcept {
     std::uint32_t nanos = 0;
     if (!TryHit(unix_ns, nanos)) {
       nanos = Refresh(unix_ns);
@@ -37,6 +36,7 @@ class HeaderCache {
     if (const auto status = out.Push('['); status != ErrorCode::kSuccess) return status;
     const auto name = LevelName(level);
     if (const auto status = out.Append(name.data(), name.size()); status != ErrorCode::kSuccess) return status;
+    if (!include_thread_slot) return out.Push(']');
     if (const auto status = out.Append("] [", 3); status != ErrorCode::kSuccess) return status;
     if (const auto status = FormatUint(out, tid); status != ErrorCode::kSuccess) return status;
     if (const auto status = out.Push(':'); status != ErrorCode::kSuccess) return status;

@@ -35,6 +35,8 @@ constexpr auto LogCall(
 
 int main() {
   constexpr auto nums = zerolog::format::FormatString<zerolog::abi::Level::kInfo, unsigned, double>{"{:x}:{:.2f}"};
+  const std::string_view file{nums.info->file, nums.info->file_len};
+  if (file != "consteval_parser_test.cc") return 1;
   if (const int code = Render(nums.info, "ff:1.50", 10, 255U, 1.5)) return code;
   constexpr auto escaped = zerolog::format::FormatString<zerolog::abi::Level::kInfo>{"{{ok}}"};
   if (const int code = Render(escaped.info, "{ok}", 20)) return code;
