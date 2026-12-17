@@ -4,7 +4,7 @@ set -euo pipefail
 
 vcpkg_root="${VCPKG_ROOT:-$HOME/.vcpkg}"
 vcpkg_baseline="aa40adda5352e87655b8583cfb2451d5e9e276fd"
-default_overlay_ref="4d97d4fb9d7982095ede2aada30e591dbdb5c546"
+default_overlay_ref="b8cfd4b96924dab2cfd8844246d87daa967da383"
 
 cache_root="${TRUNKSZI_CI_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/trunkszi-ci}"
 overlay_ref="${TRUNKSZI_VCPKG_OVERLAY_REF:-$default_overlay_ref}"
@@ -56,12 +56,38 @@ resolve_overlay_ports() (
     return 0
   fi
 
-  local staging
+  local staging fetch_url="$TRUNKSZI_VCPKG_OVERLAY_URL"
   staging="$(mktemp -d "$(dirname "$snap")/.snap-${overlay_ref:0:12}.XXXXXX")" || return 1
   trap 'rm -rf -- "$staging"' EXIT
   git -C "$staging" init --quiet || return 1
-  if ! GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-       git -C "$staging" fetch --quiet --depth=1 "$TRUNKSZI_VCPKG_OVERLAY_URL" "$overlay_ref" ||
+  local -a git_env=(GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true)
+  if [[ -n "${VCPKG_DEPLOY_KEY:-}" ]]; then
+    (umask 077; mkdir -p "$HOME/.ssh")
+    local key_path="$HOME/.ssh/id_ci_vcpkg"
+    (umask 077; printf '%s\n' "${VCPKG_DEPLOY_KEY%$'\n'}" > "$key_path")
+    if [[ ! -s "$HOME/.ssh/known_hosts" ]] || ! grep -q "github.com" "$HOME/.ssh/known_hosts" 2>/dev/null; then
+      ssh-keyscan -t ed25519,rsa github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
+    fi
+    chmod 600 "$HOME/.ssh/known_hosts" 2>/dev/null || true
+    touch "$HOME/.ssh/config"
+    chmod 600 "$HOME/.ssh/config"
+    if ! grep -q "^Host github-ci-vcpkg$" "$HOME/.ssh/config" 2>/dev/null; then
+      cat >> "$HOME/.ssh/config" <<EOF
+
+Host github-ci-vcpkg
+  HostName github.com
+  User git
+  IdentityFile ${key_path}
+  IdentitiesOnly yes
+  StrictHostKeyChecking accept-new
+EOF
+    fi
+    git_env+=("GIT_SSH_COMMAND=ssh -F $HOME/.ssh/config -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15")
+    fetch_url="git@github-ci-vcpkg:trunkszi/vcpkg.git"
+  else
+    git_env+=(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null)
+  fi
+  if ! env "${git_env[@]}" git -C "$staging" fetch --quiet --depth=1 "$fetch_url" "$overlay_ref" ||
      ! git -C "$staging" checkout --quiet --detach FETCH_HEAD ||
      [[ "$(git -C "$staging" rev-parse HEAD)" != "$overlay_ref" ]]; then
     echo "Unable to check out trunkszi/vcpkg at ${overlay_ref}" >&2
