@@ -23,7 +23,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  TRUNKSZI_VCPKG_OVERLAY_REF: "4d97d4fb9d7982095ede2aada30e591dbdb5c546"
+  TRUNKSZI_VCPKG_OVERLAY_REF: "b8cfd4b96924dab2cfd8844246d87daa967da383"
 
 jobs:
   classify:
@@ -139,6 +139,8 @@ jobs:
           restore-keys: |
             zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-
       - name: Set up vcpkg and overlay ports
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         run: |
           n="$(nproc)"
           jobs=$(( n > 32 ? 32 : n ))
@@ -210,6 +212,8 @@ jobs:
           restore-keys: |
             zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-
       - name: Set up vcpkg and overlay ports
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         run: |
           n="$(nproc)"
           jobs=$(( n > 32 ? 32 : n ))
@@ -356,6 +360,8 @@ jobs:
           restore-keys: |
             zerolog-toolchain-v0.0.1-ubuntu22-${{ runner.os }}-host-gcc-glibc-
       - name: Set up vcpkg and overlay ports
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         run: |
           n="$(nproc)"
           jobs=$(( n > 32 ? 32 : n ))
