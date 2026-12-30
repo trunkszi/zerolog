@@ -1,4 +1,4 @@
-foreach(name IN ITEMS deleted_push deleted_resize invalid_flag invalid_field)
+foreach(name IN ITEMS deleted_push deleted_resize deleted_pop invalid_flag invalid_field)
   zerolog_add_negative_test(zerolog_abi_${name} "abi/${name}.cc")
 endforeach()
 
