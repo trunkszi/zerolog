@@ -28,9 +28,11 @@ class ScratchHeap final {
   [[nodiscard]] Result<abi::HeapNode> Pop() noexcept {
     if (nodes_.empty()) return std::unexpected(ErrorCode::kWouldBlock);
     const auto result = nodes_.data()[0];
+    // TryPush rejects out-of-range slots before inserting a node.
+    [[assume(result.slot < 64)]];
     mask_ = mask_.clear(result.slot);
     const auto last = nodes_.data()[nodes_.size() - 1];
-    nodes_.pop_back();
+    nodes_.unchecked_pop_back();
     if (nodes_.empty()) return result;
     nodes_.data()[0] = last;
     std::uint32_t index = 0;

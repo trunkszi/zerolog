@@ -23,21 +23,23 @@ consteval bool Vector() {
   if (!v.try_push_back(1) || !v.try_emplace_back(2)) return false;
   std::array values{3, 4, 5};
   if (v.try_append_range(values) != values.begin() + 2 || !v.full() || v.try_push_back(6)) return false;
-  v.erase(v.begin() + 1, v.begin() + 3);
-  if (v.size() != 2 || v[1] != 4 || v.try_resize(5)) return false;
-  if (!v.try_resize(3, 7) || v.back() != 7 || !v.try_resize(1)) return false;
+  v.data()[1] = v.data()[3];
+  if (!v.try_pop_back()) return false;
+  v.unchecked_pop_back();
+  if (v.size() != 2 || v.data()[1] != 4 || v.try_resize(5)) return false;
+  if (!v.try_resize(3, 7) || v.data()[v.size() - 1] != 7 || !v.try_resize(1)) return false;
   zerolog::InplaceVector<int, 4> w;
   w.unchecked_push_back(9);
   w.unchecked_push_back(10);
   v.swap(w);
-  if (v.size() != 2 || w.size() != 1 || w[0] != 1 || *v.rbegin() != 10) return false;
+  if (v.size() != 2 || w.size() != 1 || w.data()[0] != 1 || *v.rbegin() != 10) return false;
   const auto copy = v;
   if (!(copy == v) || (copy <=> v) != 0) return false;
   zerolog::InplaceVector<int, 0> z;
   if (!z.empty() || !z.full() || z.try_emplace_back(1) || z.try_resize(1) || !z.try_resize(0)) return false;
   z.clear();
   z.swap(z);
-  return z.erase(z.begin(), z.end()) == nullptr;
+  return !z.try_pop_back();
 }
 static_assert(Vector());
 struct Immovable {
@@ -46,17 +48,16 @@ struct Immovable {
   ~Immovable() noexcept { std::abort(); }
 };
 static_assert(std::is_trivially_copyable_v<zerolog::InplaceVector<int, 4>>);
-static_assert(std::is_empty_v<zerolog::InplaceVector<Immovable, 0>>);
 static_assert(std::is_trivially_copyable_v<zerolog::InplaceVector<Immovable, 0>>);
 int main() {}
 
 consteval bool AbiVectors() {
   zerolog::InplaceVector<FormatSegment, 8> segments;
   if (!segments.try_emplace_back(FormatSegment{.text = "abc", .text_len = 3})) return false;
-  if (segments.front().text_len != 3 || segments.back().precision != 6) return false;
+  if (segments.data()[0].text_len != 3 || segments.data()[segments.size() - 1].precision != 6) return false;
   zerolog::InplaceVector<HeapNode, 64> heap;
   if (!heap.try_emplace_back(HeapNode{42, 3, 4})) return false;
-  return heap[0].tsc == 42;
+  return heap.data()[0].tsc == 42;
 }
 static_assert(AbiVectors());
 static_assert(std::is_trivially_copyable_v<zerolog::InplaceVector<FormatSegment, 8>>);

@@ -13,8 +13,13 @@ int main() {
     CHECK(!heap.Contains(node->slot));
   }
   CHECK(heap.Empty());
+  const auto drained = heap.Pop();
+  CHECK(!drained && drained.error() == zerolog::ErrorCode::kWouldBlock);
   CHECK(heap.TryPush({10, 4, 4}) == zerolog::ErrorCode::kSuccess);
   CHECK(heap.TryPush({9, 4, 4}) == zerolog::ErrorCode::kInvalidArgument);
   CHECK(heap.TryPush({10, 2, 4}) == zerolog::ErrorCode::kSuccess);
   CHECK(heap.Pop()->slot == 2 && heap.Pop()->slot == 4);
+  CHECK(heap.Empty() && !heap.Contains(4));
+  const auto empty_again = heap.Pop();
+  CHECK(!empty_again && empty_again.error() == zerolog::ErrorCode::kWouldBlock);
 }
